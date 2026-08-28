@@ -1,0 +1,6 @@
+{
+  "education": ["BSc Software Engineering, in progress"],
+  "skills": ["Node.js", "PostgreSQL", "Docker", "REST API design"],
+  "projects": ["Built a microservices e-commerce backend", "Implemented CI/CD pipeline with GitHub Actions"],
+  "experience": ["Part-time backend intern at a local startup"]
+}

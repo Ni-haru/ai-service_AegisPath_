@@ -1,0 +1,6 @@
+{
+  "education": ["BSc Computer Science, in progress"],
+  "skills": ["Python", "TensorFlow", "Docker", "PyTorch", "Pandas"],
+  "projects": ["Built an image classifier for plant disease detection", "Trained a small LLM fine-tune for text summarization"],
+  "experience": ["Teaching assistant for intro ML course"]
+}

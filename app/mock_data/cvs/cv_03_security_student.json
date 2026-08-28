@@ -1,0 +1,6 @@
+{
+  "education": ["BSc Cybersecurity, in progress"],
+  "skills": ["Network security", "Python", "Linux", "Wireshark", "OWASP Top 10"],
+  "projects": ["Set up a home lab with Vault and ModSecurity", "Completed 3 CTF competitions, ranked top 10%"],
+  "experience": ["Security research intern (summer)"]
+}
