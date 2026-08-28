@@ -48,29 +48,41 @@ class OllamaBadOutput(OllamaError):
 
 # ---------- mock responses ----------
 
-MOCK_RESPONSES: dict[str, dict] = {
-    "analyze": {
-        "score": 72,
-        "strengths": ["Solid systems programming background", "Real Docker experience"],
-        "weaknesses": ["No measurable impact stated", "Projects lack outcomes"],
-        "missing_skills": ["CI/CD", "Kubernetes", "Monitoring"],
-        "suggestions": [
-            "Quantify results: 'reduced build time by 40%' beats 'improved builds'.",
-            "Add a line about testing to each project entry.",
-        ],
-    },
-    "improve": {
-        "improved": "Built and deployed a containerised microservice stack with Docker Compose, cutting environment setup from hours to a single command.",
-        "notes": ["Led with the outcome", "Added a concrete measurement"],
-    },
-    "skills": {
-        "skills": [
-            {"name": "Python", "category": "programming", "confidence": 0.95},
-            {"name": "Docker", "category": "infrastructure", "confidence": 0.9},
-            {"name": "Threat modelling", "category": "security", "confidence": 0.6},
-        ]
-    },
+# Canned responses used when MOCK_MODE is on. These MUST match the
+# response models in models.py exactly — if they drift, mock mode goes
+# green while real mode returns 502, which is the worst possible way to
+# find out. The tests assert both paths for that reason.
+
+MOCK_ANALYZE: dict = {
+    "score": 72,
+    "strengths": ["Solid systems programming background", "Real Docker experience"],
+    "weaknesses": ["No measurable impact stated", "Projects lack outcomes"],
+    "missing_skills": ["CI/CD", "Kubernetes", "Monitoring"],
+    "suggestions": [
+        "Quantify results: 'reduced build time by 40%' beats 'improved builds'.",
+        "Add a line about testing to each project entry.",
+    ],
 }
+
+MOCK_SKILLS: dict = {
+    "skills": [
+        {"name": "Python", "category": "programming", "confidence": 0.95},
+        {"name": "Docker", "category": "infrastructure", "confidence": 0.9},
+        {"name": "Threat modelling", "category": "security", "confidence": 0.6},
+    ]
+}
+
+
+def mock_improve(section: str, content: str) -> dict:
+    """Built per-request so 'original' echoes the caller's real input."""
+    return {
+        "original": content,
+        "suggested": (
+            f"Built and deployed a containerised {section} with Docker, cutting "
+            "environment setup from hours to a single command."
+        ),
+        "explanation": "Led with the outcome and added a concrete measurement.",
+    }
 
 
 # ---------- client ----------
@@ -141,7 +153,7 @@ async def check_model() -> tuple[bool, str]:
     return True, f"model '{settings.OLLAMA_MODEL}' ready"
 
 
-async def generate_json(prompt: str, mock_key: str) -> dict:
+async def generate_json(prompt: str, mock_response: dict) -> dict:
     """
     Send a prompt to Ollama and parse the reply as JSON.
 
@@ -149,8 +161,8 @@ async def generate_json(prompt: str, mock_key: str) -> dict:
     service — and the team's frontend — works before Ollama exists.
     """
     if settings.MOCK_MODE:
-        logger.info("MOCK_MODE on — returning canned '%s' response", mock_key)
-        return MOCK_RESPONSES[mock_key]
+        logger.info("MOCK_MODE on — returning canned response")
+        return mock_response
 
     url = f"{settings.OLLAMA_HOST}/api/generate"
     payload = {

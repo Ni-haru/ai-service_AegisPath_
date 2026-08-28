@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ai-service bench</title>
+<style>
+  /* Instrument-panel palette: cool putty and slate, status-keyed accents.
+     Deliberately not terminal-black — this reads as lab equipment, and the
+     colour is reserved for the one thing that carries meaning: status. */
+  :root {
+    --bg:      #d9ded9;
+    --panel:   #f1f3f0;
+    --ink:     #17201d;
+    --ink-dim: #5e6b65;
+    --rule:    #b3bdb6;
+    --ok:      #256b4d;
+    --warn:    #9a5f13;
+    --err:     #9c2b2b;
+    --live:    #2b5f8c;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.5;
+  }
+
+  header {
+    padding: 18px 22px 14px;
+    border-bottom: 1px solid var(--rule);
+    display: flex;
+    align-items: baseline;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  header h1 {
+    margin: 0;
+    font-family: var(--mono);
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  header .meta {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--ink-dim);
+  }
+  header .mode {
+    margin-left: auto;
+    font-family: var(--mono);
+    font-size: 12px;
+    padding: 3px 9px;
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+    background: var(--panel);
+  }
+
+  main {
+    display: grid;
+    grid-template-columns: 230px minmax(0, 1fr);
+    gap: 0;
+    min-height: calc(100vh - 62px);
+  }
+
+  /* ---------- endpoint list ---------- */
+
+  nav {
+    border-right: 1px solid var(--rule);
+    padding: 14px 0;
+  }
+  nav .group {
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--ink-dim);
+    padding: 14px 18px 6px;
+  }
+  nav button {
+    display: block;
+    width: 100%;
+    text-align: left;
+    padding: 7px 18px;
+    border: 0;
+    border-left: 3px solid transparent;
+    background: none;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    color: var(--ink);
+    cursor: pointer;
+  }
+  nav button:hover { background: var(--panel); }
+  nav button[aria-current="true"] {
+    border-left-color: var(--ink);
+    background: var(--panel);
+    font-weight: 600;
+  }
+  nav button .verb {
+    color: var(--ink-dim);
+    margin-right: 7px;
+    font-size: 11px;
+  }
+
+  /* ---------- request / response ---------- */
+
+  .work { padding: 18px 22px 40px; min-width: 0; }
+
+  .path {
+    font-family: var(--mono);
+    font-size: 13px;
+    margin-bottom: 4px;
+  }
+  .about {
+    color: var(--ink-dim);
+    margin: 0 0 16px;
+    max-width: 62ch;
+  }
+
+  label {
+    display: block;
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--ink-dim);
+    margin-bottom: 6px;
+  }
+
+  textarea {
+    width: 100%;
+    min-height: 190px;
+    padding: 12px 13px;
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+    background: var(--panel);
+    color: var(--ink);
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.6;
+    resize: vertical;
+  }
+  textarea:focus-visible,
+  button:focus-visible {
+    outline: 2px solid var(--live);
+    outline-offset: 1px;
+  }
+
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin: 12px 0 20px;
+    flex-wrap: wrap;
+  }
+  .send {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    padding: 8px 18px;
+    border: 1px solid var(--ink);
+    border-radius: 2px;
+    background: var(--ink);
+    color: var(--panel);
+    cursor: pointer;
+  }
+  .send:hover { background: #000; }
+  .send[disabled] { opacity: 0.5; cursor: default; }
+  .ghost {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    padding: 8px 14px;
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+    background: transparent;
+    color: var(--ink);
+    cursor: pointer;
+  }
+  .ghost:hover { background: var(--panel); }
+  .hint { font-family: var(--mono); font-size: 11.5px; color: var(--ink-dim); }
+
+  /* ---------- the readout: this page's one loud element ---------- */
+
+  .readout {
+    display: flex;
+    align-items: stretch;
+    border: 1px solid var(--rule);
+    border-left-width: 6px;
+    border-left-color: var(--rule);
+    border-radius: 2px;
+    background: var(--panel);
+    font-family: var(--mono);
+    margin-bottom: 0;
+  }
+  .readout .code {
+    font-size: 30px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    padding: 12px 20px;
+    min-width: 108px;
+    border-right: 1px solid var(--rule);
+    display: flex;
+    align-items: center;
+  }
+  .readout .detail {
+    padding: 12px 18px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 3px;
+    min-width: 0;
+  }
+  .readout .line1 { font-size: 12.5px; word-break: break-all; }
+  .readout .line2 { font-size: 11.5px; color: var(--ink-dim); }
+
+  .readout[data-class="ok"]      { border-left-color: var(--ok); }
+  .readout[data-class="ok"]   .code { color: var(--ok); }
+  .readout[data-class="client"]  { border-left-color: var(--warn); }
+  .readout[data-class="client"].code,
+  .readout[data-class="client"] .code { color: var(--warn); }
+  .readout[data-class="server"]  { border-left-color: var(--err); }
+  .readout[data-class="server"] .code { color: var(--err); }
+  .readout[data-class="live"]    { border-left-color: var(--live); }
+  .readout[data-class="live"] .code { color: var(--live); font-size: 15px; }
+
+  pre {
+    margin: 0;
+    padding: 14px 16px;
+    border: 1px solid var(--rule);
+    border-top: 0;
+    border-radius: 0 0 2px 2px;
+    background: var(--panel);
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.65;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 460px;
+  }
+  pre:empty { display: none; }
+
+  @media (max-width: 720px) {
+    main { grid-template-columns: 1fr; }
+    nav { border-right: 0; border-bottom: 1px solid var(--rule); }
+    .readout { flex-direction: column; }
+    .readout .code { border-right: 0; border-bottom: 1px solid var(--rule); }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .readout { transition: border-left-color 120ms ease; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>ai-service bench</h1>
+  <span class="meta" id="version">connecting…</span>
+  <span class="mode" id="mode">mode: ?</span>
+</header>
+
+<main>
+  <nav id="nav"></nav>
+
+  <div class="work">
+    <div class="path" id="path"></div>
+    <p class="about" id="about"></p>
+
+    <label for="body">Request body</label>
+    <textarea id="body" spellcheck="false"></textarea>
+
+    <div class="controls">
+      <button class="send" id="send">Send request</button>
+      <button class="ghost" id="reset">Reset to example</button>
+      <span class="hint">⌘/Ctrl + Enter to send</span>
+    </div>
+
+    <div class="readout" id="readout" data-class="idle">
+      <div class="code" id="status">—</div>
+      <div class="detail">
+        <div class="line1" id="line1">No request sent yet.</div>
+        <div class="line2" id="line2">Pick an endpoint, edit the body, send it.</div>
+      </div>
+    </div>
+    <pre id="out"></pre>
+  </div>
+</main>
+
+<script>
+// Same origin as the API, so no CORS and no base URL to configure.
+const ENDPOINTS = [
+  { group: "CV", id: "analyze", method: "POST", path: "/ai/cv/analyze",
+    about: "Scores a CV and returns strengths, weaknesses and missing skills. Calls the model.",
+    body: { cv: {
+      education: ["1337 Coding School — Common Core"],
+      skills: ["Python", "Docker", "FastAPI", "C"],
+      projects: ["ft_transcendence — microservices platform with a self-hosted LLM"],
+      experience: []
+    }}},
+  { group: "CV", id: "improve", method: "POST", path: "/ai/cv/improve",
+    about: "Rewrites one section without inventing facts. Returns original, suggested and an explanation.",
+    body: { section: "projects", content: "I made a website with docker and some AI stuff." }},
+  { group: "CV", id: "skills", method: "POST", path: "/ai/cv/skills",
+    about: "Extracts skills with a category and a confidence score.",
+    body: { cv: { skills: ["Python", "Docker", "Prometheus"], projects: ["WAF configuration"] }}},
+  { group: "CV", id: "stream", method: "POST", path: "/ai/cv/analyze/stream", stream: true,
+    about: "Same analysis, streamed token by token. Errors arrive in the stream as [error] …, not as a status code.",
+    body: { cv: { skills: ["Python", "Docker"] }}},
+
+  { group: "Matching", id: "recommend", method: "POST", path: "/ai/recommend",
+    about: "Student side: one student, many internships, ranked by skill overlap. No model call.",
+    body: {
+      student: { skills: ["Python", "Docker", "FastAPI"], education: ["1337"], projects: ["ft_transcendence"] },
+      internships: [
+        { id: 1, title: "AI Engineering Intern", required_skills: ["Python", "PyTorch", "Docker"] },
+        { id: 2, title: "Security Analyst Intern", required_skills: ["Networking", "Linux"] },
+        { id: 3, title: "Backend Intern", required_skills: ["Python", "FastAPI"] }
+      ]}},
+  { group: "Matching", id: "rank", method: "POST", path: "/ai/rank/students",
+    about: "Company side: one internship, many students, ranked by how much of the job they cover.",
+    body: {
+      internship: { id: 1, title: "AI Engineering Intern", required_skills: ["Python", "PyTorch", "Docker"] },
+      students: [
+        { id: 101, skills: ["Python", "Docker", "PyTorch"] },
+        { id: 102, skills: ["Python", "Docker"] },
+        { id: 103, skills: ["Java"] }
+      ],
+      min_score: 0.0 }},
+
+  { group: "Health", id: "health", method: "GET", path: "/health",
+    about: "Liveness. Is the process up? Never touches Ollama.", body: null },
+  { group: "Health", id: "ready", method: "GET", path: "/health/ready",
+    about: "Readiness. Is the model actually pulled and usable? Returns 503 when it isn't.", body: null },
+];
+
+const $ = id => document.getElementById(id);
+let current = ENDPOINTS[0];
+
+function buildNav() {
+  const nav = $("nav");
+  let group = null;
+  for (const ep of ENDPOINTS) {
+    if (ep.group !== group) {
+      group = ep.group;
+      const h = document.createElement("div");
+      h.className = "group";
+      h.textContent = group;
+      nav.appendChild(h);
+    }
+    const b = document.createElement("button");
+    b.dataset.id = ep.id;
+    b.innerHTML = `<span class="verb">${ep.method}</span>${ep.path.replace("/ai/", "")}`;
+    b.onclick = () => select(ep);
+    nav.appendChild(b);
+  }
+}
+
+function select(ep) {
+  current = ep;
+  for (const b of document.querySelectorAll("nav button"))
+    b.setAttribute("aria-current", String(b.dataset.id === ep.id));
+  $("path").textContent = `${ep.method} ${ep.path}`;
+  $("about").textContent = ep.about;
+  $("body").value = ep.body ? JSON.stringify(ep.body, null, 2) : "";
+  $("body").disabled = !ep.body;
+  reset();
+}
+
+function reset() {
+  $("readout").dataset.class = "idle";
+  $("status").textContent = "—";
+  $("line1").textContent = "No request sent yet.";
+  $("line2").textContent = "Pick an endpoint, edit the body, send it.";
+  $("out").textContent = "";
+}
+
+function classOf(code) {
+  if (code >= 500) return "server";
+  if (code >= 400) return "client";
+  if (code >= 200) return "ok";
+  return "idle";
+}
+
+function show(code, line1, line2, out, cls) {
+  $("readout").dataset.class = cls || classOf(code);
+  $("status").textContent = code;
+  $("line1").textContent = line1;
+  $("line2").textContent = line2;
+  $("out").textContent = out;
+}
+
+async function send() {
+  const ep = current;
+  let payload = null;
+
+  if (ep.body) {
+    // Catch malformed JSON here rather than sending it — a local typo
+    // shouldn't look like a server error.
+    try {
+      payload = JSON.parse($("body").value);
+    } catch (err) {
+      show("JSON", "Request body isn't valid JSON.", String(err.message), "", "client");
+      return;
+    }
+  }
+
+  $("send").disabled = true;
+  const started = performance.now();
+
+  try {
+    const resp = await fetch(ep.path, {
+      method: ep.method,
+      headers: payload ? { "Content-Type": "application/json" } : {},
+      body: payload ? JSON.stringify(payload) : undefined,
+    });
+
+    if (ep.stream) {
+      // Read the body as it arrives so you can watch tokens land.
+      show("live", `${ep.method} ${ep.path}`, "streaming…", "", "live");
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let text = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        text += dec.decode(value, { stream: true });
+        $("out").textContent = text;
+      }
+      const ms = Math.round(performance.now() - started);
+      const failed = text.includes("[error]");
+      show(resp.status,
+           `${ep.method} ${ep.path}`,
+           `${ms} ms · ${text.length} chars` + (failed ? " · stream carried an error" : " · complete"),
+           text,
+           failed ? "server" : classOf(resp.status));
+    } else {
+      const ms = Math.round(performance.now() - started);
+      const text = await resp.text();
+      let out = text;
+      try { out = JSON.stringify(JSON.parse(text), null, 2); } catch {}
+      show(resp.status, `${ep.method} ${ep.path}`, `${ms} ms · ${text.length} bytes`, out);
+    }
+  } catch (err) {
+    // fetch only rejects when the request never completed.
+    show("×", "Could not reach the service.",
+         "Is it running on this port? " + err.message, "", "server");
+  } finally {
+    $("send").disabled = false;
+  }
+}
+
+async function probe() {
+  try {
+    const r = await fetch("/");
+    const d = await r.json();
+    $("version").textContent = `${d.service} v${d.version}`;
+    $("mode").textContent = `mode: ${d.mode}`;
+  } catch {
+    $("version").textContent = "service unreachable";
+  }
+}
+
+$("send").onclick = send;
+$("reset").onclick = () => select(current);
+document.addEventListener("keydown", e => {
+  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); send(); }
+});
+
+buildNav();
+select(ENDPOINTS[0]);
+probe();
+</script>
+</body>
+</html>

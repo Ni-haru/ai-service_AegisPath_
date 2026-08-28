@@ -12,11 +12,12 @@ directory first.
 
 import json
 import logging
+import pathlib
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .config import settings
@@ -28,8 +29,12 @@ from .models import (
 )
 from . import prompts
 from .matching import rank_internships
+from .postcheck import sanitize_analysis
+from .rank_models import RankStudentsRequest, RankStudentsResponse
+from .ranking import rank_students
 from .ollama_client import (
     generate_json, check_model, check_health, stream_generate,
+    MOCK_ANALYZE, MOCK_SKILLS, mock_improve,
     OllamaError, OllamaUnavailable, OllamaModelNotFound,
     OllamaTimeout, OllamaBadOutput,
 )
@@ -102,8 +107,24 @@ def root():
         "version": settings.VERSION,
         "mode": "mock" if settings.MOCK_MODE else "ollama",
         "docs": "/docs",
+        "ui": "/ui" if settings.ENABLE_UI else None,
         "endpoints": _route_list(),
     }
+
+
+@app.get("/ui", include_in_schema=False)
+def playground():
+    """
+    Single-file test bench for every endpoint.
+
+    Served by the app itself so it shares the origin with the API —
+    no CORS setup, no build step, nothing to install. It is a
+    development tool, so it is off when ENABLE_UI is false; turn it off
+    in any deployment that is reachable from outside your machine.
+    """
+    if not settings.ENABLE_UI:
+        raise HTTPException(status_code=404, detail="UI disabled")
+    return FileResponse(pathlib.Path(__file__).parent / "static" / "playground.html")
 
 
 @app.get("/health", tags=["meta"])
@@ -145,20 +166,26 @@ async def readiness():
 
 @app.post("/ai/cv/analyze", response_model=AnalyzeResponse, tags=["cv"])
 async def analyze_cv(req: AnalyzeRequest):
-    data = await _call_model(prompts.build_analyze_prompt(req.cv), "analyze")
+    # prompts.* take a JSON *string*, not the model object — the CV is
+    # serialised once here and passed through as opaque data.
+    prompt = prompts.analyze_prompt(req.cv.model_dump_json())
+    data = await _call_model(prompt, MOCK_ANALYZE)
+    # Drop output that contradicts the input before it reaches the caller.
+    data, _ = sanitize_analysis(data, req.cv)
     return _validate(AnalyzeResponse, data)
 
 
 @app.post("/ai/cv/improve", response_model=ImproveResponse, tags=["cv"])
 async def improve_cv(req: ImproveRequest):
-    prompt = prompts.build_improve_prompt(req.section, req.content, req.target_role)
-    data = await _call_model(prompt, "improve")
+    prompt = prompts.improve_prompt(req.section, req.content)
+    data = await _call_model(prompt, mock_improve(req.section, req.content))
     return _validate(ImproveResponse, data)
 
 
 @app.post("/ai/cv/skills", response_model=SkillsExtractResponse, tags=["cv"])
 async def extract_skills(req: SkillsExtractRequest):
-    data = await _call_model(prompts.build_skills_prompt(req.cv), "skills")
+    prompt = prompts.skills_extract_prompt(req.cv.model_dump_json())
+    data = await _call_model(prompt, MOCK_SKILLS)
     return _validate(SkillsExtractResponse, data)
 
 
@@ -167,32 +194,56 @@ async def analyze_cv_stream(req: AnalyzeRequest):
     """
     Token-by-token analysis, for the 'typing' effect on the frontend.
 
-    Errors are surfaced IN BAND, not as a status code. Once streaming
-    starts the HTTP status and headers are already on the wire, so a
-    later failure cannot be reported as a 503 — the only honest option
-    is to emit an error event in the stream itself and let the client
-    handle it.
-    """
-    prompt = prompts.build_analyze_prompt(req.cv)
+    Errors are surfaced IN BAND as an `[error] ...` marker, not as a
+    status code. Once the first chunk is written the status line and
+    headers are already on the wire, so a mid-flight failure physically
+    cannot become a 503 — the only honest option is to emit it in the
+    stream and let the client react.
 
-    async def event_stream():
+    Format is plain text rather than SSE: the client reads the body as
+    a stream and appends chunks directly. Trade-off worth knowing — a
+    sentinel string is ambiguous if the model ever emits the literal
+    text `[error]`, which a JSON event format would avoid. Fine at this
+    scale, but that's the reason to switch if the frontend ever parses
+    the stream rather than just displaying it.
+    """
+    prompt = prompts.analyze_prompt(req.cv.model_dump_json())
+
+    async def token_stream():
         try:
             async for chunk in stream_generate(prompt):
                 if chunk:
-                    yield f"data: {json.dumps({'chunk': chunk})}\n\n"
+                    yield chunk
         except OllamaError as exc:
             logger.warning("Stream failed mid-flight: %s", exc)
-            yield f"data: {json.dumps({'error': str(exc)})}\n\n"
-        else:
-            yield "data: {\"done\": true}\n\n"
+            yield f"[error] {exc}"
 
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+    return StreamingResponse(token_stream(), media_type="text/plain")
 
 
 @app.post("/ai/recommend", response_model=RecommendResponse, tags=["recommend"])
 async def recommend(req: RecommendRequest):
     """Deterministic skill-overlap scoring — no LLM call, so no LLM failure modes."""
     return RecommendResponse(recommendations=rank_internships(req.student, req.internships))
+
+
+@app.post("/ai/rank/students", response_model=RankStudentsResponse, tags=["recommend"])
+async def rank_candidates(req: RankStudentsRequest):
+    """
+    Company side: rank candidates for one internship.
+
+    Deterministic and LLM-free, same as /ai/recommend — a recruiter's
+    result list has to be reproducible and fast enough for a search box.
+    The response carries schema_version and generated_at so whoever
+    stores it can tell what produced it.
+    """
+    ranked = rank_students(req.internship, req.students, req.min_score, req.limit)
+    return RankStudentsResponse(
+        internship_id=req.internship.id,
+        total_candidates=len(req.students),
+        returned=len(ranked),
+        ranked=ranked,
+    )
 
 
 # ------------------------------------------------------------- internals
@@ -211,10 +262,10 @@ def _route_list() -> list[str]:
     return sorted(seen)
 
 
-async def _call_model(prompt: str, mock_key: str) -> dict:
+async def _call_model(prompt: str, mock_response: dict) -> dict:
     """Translate every Ollama failure into a status code the caller can act on."""
     try:
-        return await generate_json(prompt, mock_key)
+        return await generate_json(prompt, mock_response)
     except OllamaModelNotFound as exc:
         # 503, not 500: the service is fine, the dependency isn't ready.
         raise HTTPException(status_code=503, detail=str(exc)) from exc

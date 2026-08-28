@@ -59,6 +59,7 @@ class Settings:
     MAX_CV_CHARS: int = _int("MAX_CV_CHARS", 20000)           # whole CV
     MAX_SECTION_CHARS: int = _int("MAX_SECTION_CHARS", 5000)  # /ai/cv/improve
     MAX_INTERNSHIPS: int = _int("MAX_INTERNSHIPS", 100)       # per /ai/recommend
+    MAX_STUDENTS: int = _int("MAX_STUDENTS", 500)             # per /ai/rank/students
 
     # ---------- http ----------
 
@@ -67,6 +68,9 @@ class Settings:
         for o in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
         if o.strip()
     ]
+
+    # Development test bench at /ui. Turn off anywhere externally reachable.
+    ENABLE_UI: bool = _bool("ENABLE_UI", True)
 
     LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO").upper()
 
