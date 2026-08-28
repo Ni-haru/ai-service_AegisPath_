@@ -1,0 +1,16 @@
+# Keeps the build context small (faster builds) and stops secrets or
+# host-only junk from being copied into the image.
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+venv/
+.venv/
+.env
+.git/
+.gitignore
+tests/
+*.md
+Dockerfile
+.dockerignore
+run.sh

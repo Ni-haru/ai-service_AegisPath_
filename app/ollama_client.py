@@ -1,17 +1,9 @@
 """
-Thin wrapper around Ollama's REST API.
+Thin wrapper around the Ollama HTTP API.
 
-Two modes, and the distinction matters:
-
-  MOCK_MODE=true   -> deliberately return canned fixtures. Ollama is
-                      never contacted. This is how teammates develop
-                      against the contract before Ollama exists.
-
-  MOCK_MODE=false  -> real inference. If Ollama is down or returns
-                      garbage, the caller gets an error. It does NOT
-                      silently fall back to mock data — serving
-                      fabricated CV feedback as if it were real model
-                      output is worse than an honest failure.
+Failure policy: every way this can fail is a distinct exception type, so
+`main.py` can translate each one into an HTTP status the caller can act
+on. A generic "something broke" is useless to the frontend team.
 """
 
 import json
@@ -25,106 +17,204 @@ from .config import settings
 logger = logging.getLogger("ai-service.ollama")
 
 
-class OllamaUnavailable(Exception):
-    """Ollama could not be reached, or timed out."""
+# ---------- typed failures ----------
+
+class OllamaError(Exception):
+    """Base class — anything that went wrong talking to the model."""
 
 
-class OllamaBadOutput(Exception):
-    """Ollama responded, but the payload wasn't usable JSON."""
+class OllamaUnavailable(OllamaError):
+    """Container is down, wrong host, or DNS name doesn't resolve."""
 
 
-def _options() -> dict:
-    return {
-        "temperature": settings.OLLAMA_TEMPERATURE,
-        "num_predict": settings.OLLAMA_NUM_PREDICT,
-    }
+class OllamaModelNotFound(OllamaError):
+    """
+    Ollama is up, but the requested model was never pulled.
+
+    This is the classic 'not found' you hit right after switching
+    MOCK_MODE to false: Ollama answers /api/generate with 404 because
+    the model isn't on disk yet. The fix is `ollama pull <model>`,
+    not a code change — so say so in the error.
+    """
 
 
-async def generate_json(prompt: str, mock_response: dict) -> dict:
-    """Send a prompt to Ollama and force JSON output."""
+class OllamaTimeout(OllamaError):
+    """Model took too long — usually a large model on a small machine."""
+
+
+class OllamaBadOutput(OllamaError):
+    """Model responded, but not with parseable JSON matching our schema."""
+
+
+# ---------- mock responses ----------
+
+MOCK_RESPONSES: dict[str, dict] = {
+    "analyze": {
+        "score": 72,
+        "strengths": ["Solid systems programming background", "Real Docker experience"],
+        "weaknesses": ["No measurable impact stated", "Projects lack outcomes"],
+        "missing_skills": ["CI/CD", "Kubernetes", "Monitoring"],
+        "suggestions": [
+            "Quantify results: 'reduced build time by 40%' beats 'improved builds'.",
+            "Add a line about testing to each project entry.",
+        ],
+    },
+    "improve": {
+        "improved": "Built and deployed a containerised microservice stack with Docker Compose, cutting environment setup from hours to a single command.",
+        "notes": ["Led with the outcome", "Added a concrete measurement"],
+    },
+    "skills": {
+        "skills": [
+            {"name": "Python", "category": "programming", "confidence": 0.95},
+            {"name": "Docker", "category": "infrastructure", "confidence": 0.9},
+            {"name": "Threat modelling", "category": "security", "confidence": 0.6},
+        ]
+    },
+}
+
+
+# ---------- client ----------
+
+def _timeout() -> httpx.Timeout:
+    return httpx.Timeout(
+        connect=settings.OLLAMA_CONNECT_TIMEOUT,
+        read=settings.OLLAMA_READ_TIMEOUT,
+        write=settings.OLLAMA_READ_TIMEOUT,
+        pool=settings.OLLAMA_CONNECT_TIMEOUT,
+    )
+
+
+async def list_models() -> list[str]:
+    """Names of models actually pulled. Used by the readiness probe."""
+    url = f"{settings.OLLAMA_HOST}/api/tags"
+    try:
+        async with httpx.AsyncClient(timeout=_timeout()) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+    except httpx.TimeoutException as exc:
+        raise OllamaTimeout(f"Timed out listing models at {url}") from exc
+    except httpx.HTTPError as exc:
+        raise OllamaUnavailable(f"Cannot reach Ollama at {settings.OLLAMA_HOST}") from exc
+
+    return [m.get("name", "") for m in resp.json().get("models", [])]
+
+
+def _model_is_present(wanted: str, available: list[str]) -> bool:
+    """Ollama reports 'llama3.2:latest'; users configure 'llama3.2'."""
+    base = wanted.split(":")[0]
+    return any(name == wanted or name.split(":")[0] == base for name in available)
+
+
+async def check_health() -> bool:
+    """
+    Can we reach Ollama at all? Returns a bool and never raises — it's a
+    probe, and a probe that throws is worse than useless.
+
+    Deliberately separate from check_model(): "the server answers" and
+    "the model I need is pulled" are different questions with different
+    fixes (start the container vs pull the model).
+    """
     if settings.MOCK_MODE:
-        return mock_response
+        return True
+    try:
+        await list_models()
+        return True
+    except OllamaError:
+        return False
 
+
+async def check_model() -> tuple[bool, str]:
+    """(ready, human-readable reason). Never raises — it's a probe."""
+    if settings.MOCK_MODE:
+        return True, "mock mode — no model required"
+    try:
+        available = await list_models()
+    except OllamaError as exc:
+        return False, str(exc)
+
+    if not _model_is_present(settings.OLLAMA_MODEL, available):
+        return False, (
+            f"model '{settings.OLLAMA_MODEL}' is not pulled. "
+            f"Run: ollama pull {settings.OLLAMA_MODEL} "
+            f"(available: {', '.join(available) or 'none'})"
+        )
+    return True, f"model '{settings.OLLAMA_MODEL}' ready"
+
+
+async def generate_json(prompt: str, mock_key: str) -> dict:
+    """
+    Send a prompt to Ollama and parse the reply as JSON.
+
+    In mock mode this short-circuits to a canned response so the whole
+    service — and the team's frontend — works before Ollama exists.
+    """
+    if settings.MOCK_MODE:
+        logger.info("MOCK_MODE on — returning canned '%s' response", mock_key)
+        return MOCK_RESPONSES[mock_key]
+
+    url = f"{settings.OLLAMA_HOST}/api/generate"
     payload = {
         "model": settings.OLLAMA_MODEL,
         "prompt": prompt,
         "stream": False,
-        "format": "json",
-        "options": _options(),
+        "format": "json",          # ask Ollama to constrain output to JSON
+        "options": {"temperature": 0.2},
     }
 
     try:
-        async with httpx.AsyncClient(timeout=settings.OLLAMA_TIMEOUT) as client:
-            resp = await client.post(f"{settings.OLLAMA_HOST}/api/generate", json=payload)
-            resp.raise_for_status()
-            data = resp.json()
+        async with httpx.AsyncClient(timeout=_timeout()) as client:
+            resp = await client.post(url, json=payload)
     except httpx.TimeoutException as exc:
-        raise OllamaUnavailable(f"timed out after {settings.OLLAMA_TIMEOUT}s") from exc
+        raise OllamaTimeout(
+            f"Model '{settings.OLLAMA_MODEL}' did not respond within "
+            f"{settings.OLLAMA_READ_TIMEOUT}s"
+        ) from exc
     except httpx.HTTPError as exc:
-        raise OllamaUnavailable(str(exc)) from exc
+        raise OllamaUnavailable(
+            f"Cannot reach Ollama at {settings.OLLAMA_HOST}. In docker-compose "
+            f"the host must be the service name (http://ollama:11434), not localhost."
+        ) from exc
 
-    raw_text = data.get("response", "")
+    # THE 404 CASE: Ollama is alive but the model was never pulled.
+    if resp.status_code == 404:
+        raise OllamaModelNotFound(
+            f"Ollama has no model named '{settings.OLLAMA_MODEL}'. "
+            f"Pull it first: ollama pull {settings.OLLAMA_MODEL}"
+        )
+
+    if resp.status_code >= 400:
+        raise OllamaError(f"Ollama returned HTTP {resp.status_code}: {resp.text[:200]}")
+
+    raw = resp.json().get("response", "")
     try:
-        parsed = json.loads(raw_text)
-    except (json.JSONDecodeError, TypeError) as exc:
-        raise OllamaBadOutput(f"model did not return valid JSON: {exc}") from exc
-
-    if not isinstance(parsed, dict):
-        raise OllamaBadOutput(f"expected a JSON object, got {type(parsed).__name__}")
-
-    return parsed
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        # Log the real output for debugging, but never return it to the
+        # caller — model output is untrusted and may echo injected text.
+        logger.error("Model returned non-JSON output: %r", raw[:500])
+        raise OllamaBadOutput("Model did not return valid JSON") from exc
 
 
 async def stream_generate(prompt: str) -> AsyncIterator[str]:
-    """
-    Yield text chunks as the model produces them.
-
-    Used by the streaming endpoint so the frontend can render output
-    progressively instead of waiting for the full response.
-    """
+    """Token stream, for the 'typing' effect on the frontend later."""
     if settings.MOCK_MODE:
-        for chunk in ["This ", "is ", "a ", "mock ", "streamed ", "response."]:
+        for chunk in ("Analysing ", "your ", "CV..."):
             yield chunk
         return
 
-    payload = {
-        "model": settings.OLLAMA_MODEL,
-        "prompt": prompt,
-        "stream": True,
-        "options": _options(),
-    }
-
-    try:
-        async with httpx.AsyncClient(timeout=settings.OLLAMA_TIMEOUT) as client:
-            async with client.stream(
-                "POST", f"{settings.OLLAMA_HOST}/api/generate", json=payload
-            ) as resp:
-                resp.raise_for_status()
-                async for line in resp.aiter_lines():
-                    if not line.strip():
-                        continue
-                    try:
-                        data = json.loads(line)
-                    except json.JSONDecodeError:
-                        # Skip a malformed line rather than killing the
-                        # whole stream mid-response.
-                        logger.warning("skipping malformed stream line")
-                        continue
-                    if data.get("response"):
-                        yield data["response"]
-                    if data.get("done"):
-                        break
-    except httpx.HTTPError as exc:
-        raise OllamaUnavailable(str(exc)) from exc
-
-
-async def check_health() -> bool:
-    """Readiness probe: is Ollama actually reachable right now?"""
-    if settings.MOCK_MODE:
-        return True
-    try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.get(f"{settings.OLLAMA_HOST}/api/tags")
-            return resp.status_code == 200
-    except httpx.HTTPError:
-        return False
+    url = f"{settings.OLLAMA_HOST}/api/generate"
+    payload = {"model": settings.OLLAMA_MODEL, "prompt": prompt, "stream": True}
+    async with httpx.AsyncClient(timeout=_timeout()) as client:
+        async with client.stream("POST", url, json=payload) as resp:
+            if resp.status_code == 404:
+                raise OllamaModelNotFound(
+                    f"Ollama has no model named '{settings.OLLAMA_MODEL}'. "
+                    f"Pull it first: ollama pull {settings.OLLAMA_MODEL}"
+                )
+            async for line in resp.aiter_lines():
+                if not line:
+                    continue
+                try:
+                    yield json.loads(line).get("response", "")
+                except json.JSONDecodeError:
+                    continue

@@ -1,59 +1,74 @@
 """
-Central configuration.
+Single source of truth for runtime configuration.
 
-Everything is read from environment variables (injected by
-docker-compose, or from .env in local dev). Settings live on a single
-mutable object rather than as module-level constants so tests can
-override them cleanly without re-importing modules.
+Everything is env-driven so the same image runs locally (mock mode) and
+in Docker (real Ollama) with no code change.
+
+NOTE: the MAX_* limits are not decoration — `app/models.py` reads them
+inside its Pydantic validators. Deleting one breaks every request that
+touches a CV, so treat this file as part of the validation layer, not
+just deployment config.
 """
 
 import os
 
 
-def _env_bool(name: str, default: bool) -> bool:
-    return os.getenv(name, str(default)).strip().lower() in ("1", "true", "yes")
+def _bool(name: str, default: bool) -> bool:
+    return os.getenv(name, str(default)).strip().lower() in ("1", "true", "yes", "on")
 
 
-def _env_int(name: str, default: int) -> int:
+def _int(name: str, default: int) -> int:
     try:
         return int(os.getenv(name, default))
-    except (TypeError, ValueError):
+    except ValueError:
         return default
 
 
 class Settings:
-    def __init__(self) -> None:
-        # --- Ollama ---
-        self.OLLAMA_HOST: str = os.getenv("OLLAMA_HOST", "http://localhost:11434")
-        self.OLLAMA_MODEL: str = os.getenv("OLLAMA_MODEL", "llama3.2")
-        self.OLLAMA_TIMEOUT: float = float(_env_int("OLLAMA_TIMEOUT", 60))
+    SERVICE_NAME: str = "ai-service"
+    VERSION: str = "0.3.1"
 
-        # Low temperature: we want structured, repeatable JSON, not
-        # creative writing. Raise it only if output feels too rigid.
-        self.OLLAMA_TEMPERATURE: float = float(os.getenv("OLLAMA_TEMPERATURE", "0.2"))
-        # Hard cap on generated tokens — stops a runaway model from
-        # hanging the request.
-        self.OLLAMA_NUM_PREDICT: int = _env_int("OLLAMA_NUM_PREDICT", 800)
+    # ---------- mode ----------
 
-        # --- Mode ---
-        # MOCK_MODE=true  -> return canned fixtures, never call Ollama.
-        # MOCK_MODE=false -> call Ollama for real; if it fails, return
-        #                    503 rather than silently faking a result.
-        self.MOCK_MODE: bool = _env_bool("MOCK_MODE", True)
+    # Mock mode returns canned JSON instead of calling Ollama, so a
+    # fresh clone runs with zero setup.
+    MOCK_MODE: bool = _bool("MOCK_MODE", True)
 
-        # --- CORS (the frontend runs on a different origin) ---
-        self.CORS_ORIGINS: list[str] = [
-            o.strip()
-            for o in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
-            if o.strip()
-        ]
+    # ---------- ollama ----------
 
-        # --- Input limits (DoS + context-window protection) ---
-        self.MAX_LIST_ITEMS: int = _env_int("MAX_LIST_ITEMS", 50)
-        self.MAX_ITEM_CHARS: int = _env_int("MAX_ITEM_CHARS", 2000)
-        self.MAX_CV_CHARS: int = _env_int("MAX_CV_CHARS", 20000)
-        self.MAX_SECTION_CHARS: int = _env_int("MAX_SECTION_CHARS", 5000)
-        self.MAX_INTERNSHIPS: int = _env_int("MAX_INTERNSHIPS", 200)
+    # In Docker this must be the *container name*, not localhost:
+    # http://ollama:11434
+    OLLAMA_HOST: str = os.getenv("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+    OLLAMA_MODEL: str = os.getenv("OLLAMA_MODEL", "llama3.2")
+
+    # Separate connect vs read timeouts: a dead container should fail in
+    # seconds, while a slow model legitimately needs minutes.
+    OLLAMA_CONNECT_TIMEOUT: int = _int("OLLAMA_CONNECT_TIMEOUT", 5)
+    OLLAMA_READ_TIMEOUT: int = _int("OLLAMA_READ_TIMEOUT", 120)
+
+    # ---------- input limits (read by app/models.py) ----------
+    #
+    # Every field here ends up inside a prompt. Unbounded input means an
+    # unbounded prompt: a blown context window and a very slow request
+    # any caller can trigger repeatedly. That's a denial-of-service
+    # vector specific to LLM endpoints, which is why these are enforced
+    # by Pydantic before a single token reaches the model.
+
+    MAX_LIST_ITEMS: int = _int("MAX_LIST_ITEMS", 50)          # per CV list
+    MAX_ITEM_CHARS: int = _int("MAX_ITEM_CHARS", 1000)        # per list entry
+    MAX_CV_CHARS: int = _int("MAX_CV_CHARS", 20000)           # whole CV
+    MAX_SECTION_CHARS: int = _int("MAX_SECTION_CHARS", 5000)  # /ai/cv/improve
+    MAX_INTERNSHIPS: int = _int("MAX_INTERNSHIPS", 100)       # per /ai/recommend
+
+    # ---------- http ----------
+
+    CORS_ORIGINS: list[str] = [
+        o.strip()
+        for o in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
+        if o.strip()
+    ]
+
+    LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO").upper()
 
 
 settings = Settings()
