@@ -1,6 +1,7 @@
 """Regression tests for the 404 confusion and the Ollama failure paths."""
 
 import pytest
+import json
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -462,3 +463,53 @@ def test_switch_endpoint_is_gone_when_ui_disabled(monkeypatch):
 def test_ui_shows_a_model_selector():
     html = client.get("/ui").text
     assert 'id="model"' in html and "/ai/models/active" in html
+
+
+# --- company bench ---
+
+def test_company_bench_is_served():
+    r = client.get("/ui/company")
+    assert r.status_code == 200 and "company bench" in r.text
+
+
+def test_demo_candidate_pool_is_valid_and_rankable():
+    """
+    Whatever is actually in mock_data/cvs must satisfy the real API
+    contract, not just parse. No hardcoded count — this reads the real
+    folder, so it must not assume how many files are in it.
+    """
+    pool = client.get("/ui/company/candidates.json").json()["candidates"]
+    if not pool:
+        pytest.skip("mock_data/cvs is empty in this environment")
+    assert pool == sorted(pool, key=lambda c: c["id"])
+    r = client.post("/ai/rank/students", json={
+        "internship": {"id": 1, "title": "AI Engineering Intern",
+                       "required_skills": ["Python", "PyTorch", "Docker", "Linux"]},
+        "students": pool,
+    })
+    assert r.status_code == 200, r.text
+    ranked = r.json()["ranked"]
+    assert len(ranked) == len(pool)
+    # Ordering must be by coverage, best first.
+    assert ranked[0]["score"] >= ranked[-1]["score"]
+
+
+def test_every_demo_candidate_works_with_the_targeted_endpoint():
+    """The drill-down must not 422 on any shipped candidate."""
+    pool = client.get("/ui/company/candidates.json").json()["candidates"]
+    job = {"id": 1, "title": "AI Engineering Intern", "required_skills": ["Python", "Docker"]}
+    for c in pool:
+        cv = {k: c.get(k, []) for k in ("education", "skills", "projects", "experience")}
+        r = client.post("/ai/cv/analyze/for-job", json={"cv": cv, "internship": job})
+        assert r.status_code == 200, f"candidate {c['id']}: {r.text}"
+
+
+def test_both_benches_disappear_when_ui_disabled(monkeypatch):
+    monkeypatch.setattr("app.main.settings.ENABLE_UI", False)
+    for path in ("/ui", "/ui/company", "/ui/company/candidates.json"):
+        assert client.get(path).status_code == 404, path
+
+
+def test_benches_link_to_each_other():
+    assert '/ui/company' in client.get("/ui").text
+    assert 'href="/ui"' in client.get("/ui/company").text

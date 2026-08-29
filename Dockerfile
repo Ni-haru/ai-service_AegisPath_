@@ -27,6 +27,12 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app/ ./app/
+# No separate line for mock_data/ — it lives INSIDE app/ (app/mock_data),
+# so the COPY above already brings it in as part of that tree. This is
+# also why fixtures.py resolves its path from its own file location
+# rather than a guessed project root: app/ moves as one unit, so
+# fixtures.py and mock_data/ stay at a fixed relative offset from each
+# other on the host and in the image alike.
 
 # Run as an unprivileged user. A container process running as root
 # that escapes the container is root on the host — this is the single

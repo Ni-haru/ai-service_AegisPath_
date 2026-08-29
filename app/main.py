@@ -30,6 +30,7 @@ from .models import (
 from . import prompts
 from .matching import rank_internships
 from .postcheck import sanitize_analysis
+from .fixtures import load_candidates, load_internships
 from .targeted import (
     TargetedAnalyzeRequest, TargetedAnalyzeResponse,
     compute_coverage, fit_score, sanitize_targeted,
@@ -113,7 +114,7 @@ def root():
         "mode": "mock" if settings.MOCK_MODE else "ollama",
         "model": active_model(),
         "docs": "/docs",
-        "ui": "/ui" if settings.ENABLE_UI else None,
+        "ui": {"student": "/ui", "company": "/ui/company"} if settings.ENABLE_UI else None,
         "endpoints": _route_list(),
     }
 
@@ -121,16 +122,44 @@ def root():
 @app.get("/ui", include_in_schema=False)
 def playground():
     """
-    Single-file test bench for every endpoint.
+    Student-side bench: exercise every endpoint by hand.
 
-    Served by the app itself so it shares the origin with the API —
-    no CORS setup, no build step, nothing to install. It is a
-    development tool, so it is off when ENABLE_UI is false; turn it off
-    in any deployment that is reachable from outside your machine.
+    Served by the app so it shares the origin with the API — no CORS, no
+    build step. Development tool, so ENABLE_UI turns it off; do that
+    anywhere externally reachable.
+    """
+    return _ui_file("playground.html")
+
+
+@app.get("/ui/company", include_in_schema=False)
+def company_bench():
+    """
+    Company-side bench: paste an offer, rank a pool of CVs against it.
+    """
+    return _ui_file("company.html")
+
+
+@app.get("/ui/company/candidates.json", include_in_schema=False)
+def demo_candidates():
+    """
+    CV pool for the company bench, read live from mock_data/cvs/.
+
+    Not stored anywhere by this service — edit a file on disk, reload
+    the bench, see the change. In production this list comes from
+    profile-cv-service, which owns CV data; this is a read of your
+    existing fixtures, not a second copy of them.
     """
     if not settings.ENABLE_UI:
         raise HTTPException(status_code=404, detail="UI disabled")
-    return FileResponse(pathlib.Path(__file__).parent / "static" / "playground.html")
+    return {"candidates": load_candidates()}
+
+
+@app.get("/ui/company/internships.json", include_in_schema=False)
+def demo_internships():
+    """Offer pool for the company bench, read live from mock_data/internships/."""
+    if not settings.ENABLE_UI:
+        raise HTTPException(status_code=404, detail="UI disabled")
+    return {"internships": load_internships()}
 
 
 @app.get("/health", tags=["meta"])
@@ -411,6 +440,15 @@ async def _attach_reasons(req, top) -> None:
 
 
 # ------------------------------------------------------------- internals
+
+def _ui_file(name: str, media_type: str | None = None):
+    if not settings.ENABLE_UI:
+        raise HTTPException(status_code=404, detail="UI disabled")
+    path = pathlib.Path(__file__).parent / "static" / name
+    if not path.exists():
+        raise HTTPException(status_code=404, detail=f"{name} not found")
+    return FileResponse(path, media_type=media_type) if media_type else FileResponse(path)
+
 
 def _route_list() -> list[str]:
     seen = []
