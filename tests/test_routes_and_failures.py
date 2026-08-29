@@ -275,3 +275,190 @@ def test_analyze_prompt_defines_fields_and_rubric():
     from app import prompts
     p = prompts.analyze_prompt('{"skills":["C"]}')
     assert "Never return 0" in p and "never a weakness" in p.lower()
+
+
+# --- job-targeted analysis (step 2) ---
+
+def test_fit_score_is_deterministic_and_matches_coverage():
+    payload = {"cv": {"skills": ["Docker", "C"]},
+               "internship": {"id": 9, "title": "AI", "required_skills": ["Python", "Docker", "PyTorch"]}}
+    a = client.post("/ai/cv/analyze/for-job", json=payload).json()
+    b = client.post("/ai/cv/analyze/for-job", json=payload).json()
+    assert a["fit_score"] == b["fit_score"] == 33
+    assert a["coverage"]["matched_skills"] == ["docker"]
+    assert a["coverage"]["missing_skills"] == ["python", "pytorch"]
+
+
+def test_fit_score_survives_a_model_that_invents_one(monkeypatch):
+    """The model is never asked for a score, so it cannot corrupt one."""
+    async def liar(prompt, mock_response):
+        return {"strengths": [], "gaps": [], "suggestions": [], "fit_score": 100, "score": 100}
+    monkeypatch.setattr("app.main.generate_json", liar)
+    r = client.post("/ai/cv/analyze/for-job", json={
+        "cv": {"skills": []},
+        "internship": {"id": 1, "title": "t", "required_skills": ["Python", "Go"]}})
+    assert r.json()["fit_score"] == 0
+
+
+def test_targeted_gaps_never_name_a_skill_the_cv_has(monkeypatch):
+    async def contradictory(prompt, mock_response):
+        return {"strengths": [], "gaps": ["Docker", "No evidence of deployment work."],
+                "suggestions": []}
+    monkeypatch.setattr("app.main.generate_json", contradictory)
+    r = client.post("/ai/cv/analyze/for-job", json={
+        "cv": {"skills": ["Docker"]},
+        "internship": {"id": 1, "title": "t", "required_skills": ["Docker"]}})
+    assert r.json()["gaps"] == ["No evidence of deployment work."]
+
+
+def test_perfect_and_zero_coverage_bounds():
+    perfect = client.post("/ai/cv/analyze/for-job", json={
+        "cv": {"skills": ["Python", "Docker"]},
+        "internship": {"id": 1, "title": "t", "required_skills": ["Python", "Docker"]}}).json()
+    none = client.post("/ai/cv/analyze/for-job", json={
+        "cv": {"skills": ["Java"]},
+        "internship": {"id": 1, "title": "t", "required_skills": ["Python"]}}).json()
+    assert perfect["fit_score"] == 100 and none["fit_score"] == 0
+
+
+# --- explained ranking (step 5) ---
+
+RANK_PAYLOAD = {
+    "internship": {"id": 1, "title": "AI", "required_skills": ["python", "docker"]},
+    "students": [{"id": 1, "skills": ["python", "docker"]}, {"id": 2, "skills": ["python"]},
+                 {"id": 3, "skills": ["java"]}],
+}
+
+
+def test_no_reasons_unless_requested():
+    body = client.post("/ai/rank/students", json=RANK_PAYLOAD).json()
+    assert all(r["reason"] is None for r in body["ranked"])
+    assert body["explanations_unavailable"] is False
+
+
+def test_reasons_only_for_the_requested_top_n():
+    body = client.post("/ai/rank/students", json={**RANK_PAYLOAD, "explain_top": 2}).json()
+    assert body["ranked"][0]["reason"] and body["ranked"][1]["reason"]
+    assert body["ranked"][2]["reason"] is None
+
+
+def test_ranking_survives_a_failed_explanation_call(monkeypatch):
+    """Deterministic ranking must not go down with the model."""
+    async def boom(prompt, mock_response):
+        raise RuntimeError("model exploded")
+    monkeypatch.setattr("app.main.generate_json", boom)
+    body = client.post("/ai/rank/students", json={**RANK_PAYLOAD, "explain_top": 2}).json()
+    assert [r["student_id"] for r in body["ranked"]] == [1, 2, 3]
+    assert body["explanations_unavailable"] is True
+    assert all(r["reason"] is None for r in body["ranked"])
+
+
+def test_explanations_are_one_batched_call_not_one_per_candidate(monkeypatch):
+    calls = []
+    async def counting(prompt, mock_response):
+        calls.append(prompt)
+        return mock_response
+    monkeypatch.setattr("app.main.generate_json", counting)
+    client.post("/ai/rank/students", json={**RANK_PAYLOAD, "explain_top": 3})
+    assert len(calls) == 1, f"expected 1 batched call, got {len(calls)}"
+
+
+# --- environment detection (scripts/setup_env.py) ---
+
+def _choose(*args):
+    import importlib.util, pathlib
+    spec = importlib.util.spec_from_file_location(
+        "setup_env", pathlib.Path(__file__).resolve().parents[1] / "scripts" / "setup_env.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.choose(*args)
+
+
+def test_no_ollama_falls_back_to_mock_mode():
+    mock, _, _ = _choose(False, 0, False)
+    assert mock is True
+
+
+def test_cpu_with_ollama_uses_a_small_model():
+    mock, model, _ = _choose(False, 0, True)
+    assert mock is False and "3b" in model
+
+
+def test_big_gpu_gets_the_7b_model():
+    mock, model, _ = _choose(True, 24576, True)
+    assert mock is False and "7b" in model
+
+
+def test_tiny_gpu_does_not_get_a_model_that_wont_fit():
+    _, model, _ = _choose(True, 4096, True)
+    assert "7b" not in model
+
+
+def test_real_env_var_beats_dotenv_file():
+    """docker-compose environment: must override a local .env."""
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parents[1] / "app" / "config.py").read_text()
+    assert "setdefault" in src, "config must not clobber real env vars"
+
+
+# --- model selection ---
+
+def test_models_endpoint_reports_active_and_mock_state():
+    d = client.get("/ai/models").json()
+    assert d["active"] and d["mock_mode"] is True
+    assert d["available"] == []          # nothing to list without Ollama
+    assert d["overridden"] is False
+
+
+def test_switching_is_refused_in_mock_mode():
+    r = client.post("/ai/models/active", json={"model": "qwen2.5:7b"})
+    assert r.status_code == 409
+    assert "MOCK_MODE" in r.json()["detail"]
+
+
+def test_switching_rejects_a_model_that_is_not_pulled(monkeypatch):
+    monkeypatch.setattr("app.main.settings.MOCK_MODE", False)
+    async def only_llama():
+        return ["llama3.2:latest"]
+    monkeypatch.setattr("app.main.list_models", only_llama)
+    r = client.post("/ai/models/active", json={"model": "qwen2.5:7b"})
+    assert r.status_code == 400
+    assert "ollama pull qwen2.5:7b" in r.json()["detail"]
+
+
+def test_switching_to_a_pulled_model_takes_effect(monkeypatch):
+    from app.runtime import reset_active_model, active_model
+    monkeypatch.setattr("app.main.settings.MOCK_MODE", False)
+    async def available():
+        return ["llama3.2:latest", "qwen2.5:7b"]
+    monkeypatch.setattr("app.main.list_models", available)
+    try:
+        r = client.post("/ai/models/active", json={"model": "qwen2.5:7b"})
+        assert r.status_code == 200
+        assert r.json()["overridden"] is True
+        assert active_model() == "qwen2.5:7b"      # the client will use this
+    finally:
+        reset_active_model()
+
+
+def test_override_is_never_written_to_disk():
+    """Restart must fall back to .env — one source of truth when deployed."""
+    import ast, pathlib
+    src = (pathlib.Path(__file__).resolve().parents[1] / "app" / "runtime.py").read_text()
+    # Inspect the parsed code, not the text: a docstring mentioning
+    # "write" is not a write.
+    calls = [
+        n.func.id if isinstance(n.func, ast.Name) else getattr(n.func, "attr", "")
+        for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call)
+    ]
+    assert not ({"open", "write", "write_text", "dump"} & set(calls)), calls
+
+
+def test_switch_endpoint_is_gone_when_ui_disabled(monkeypatch):
+    monkeypatch.setattr("app.main.settings.ENABLE_UI", False)
+    assert client.post("/ai/models/active", json={"model": "x"}).status_code == 404
+
+
+def test_ui_shows_a_model_selector():
+    html = client.get("/ui").text
+    assert 'id="model"' in html and "/ai/models/active" in html

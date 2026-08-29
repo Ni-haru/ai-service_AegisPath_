@@ -6,7 +6,7 @@
 # PHONY tells make these are commands, not files to build.
 # Without it, a file called "test" would silently prevent `make test` from running.
 
-.PHONY: help install dev dev-bg dev-logs dev-stop test lint clean contracts ui \
+.PHONY: help setup setup-pull install dev dev-bg dev-logs dev-stop test lint clean contracts ui remote \
         build run run-ollama stop logs shell \
         pull-model health ready
 
@@ -18,10 +18,15 @@ NETWORK ?= aegispath-net
 VOLUME  ?= ollama-models
 PORT    ?= 8001
 MODEL   ?= llama3.2
+# Suggested upgrades once you have a GPU: qwen2.5:7b, llama3.1:8b, qwen2.5:14b
 
 # ------------------------------------------------------------------ help
 
 help:
+	@echo ""
+	@echo "  Setup"
+	@echo "    make setup         detect CPU/GPU/Ollama and write .env"
+	@echo "    make setup-pull    same, and pull the chosen model"
 	@echo ""
 	@echo "  Dev"
 	@echo "    make install       install runtime deps (requirements.txt)"
@@ -52,10 +57,19 @@ help:
 	@echo "  Test bench"
 	@echo "    make ui            open the browser bench at /ui"
 	@echo ""
+	@echo "  Remote GPU (Colab/Kaggle notebook)"
+	@echo "    make remote URL=https://xxx.trycloudflare.com [MODEL=qwen2.5:7b]"
+	@echo ""
 	@echo "  Overrides:  make run PORT=8002   make run-ollama MODEL=mistral"
 	@echo ""
 
 # ------------------------------------------------------------------ dev
+
+setup:
+	python3 scripts/setup_env.py --force
+
+setup-pull:
+	python3 scripts/setup_env.py --force --pull
 
 install:
 	pip install -r requirements.txt
@@ -195,3 +209,19 @@ ui:
 	    echo "in the browser on YOUR machine, or forward the port:"; \
 	    echo "  ssh -L $(PORT):localhost:$(PORT) <host>"; \
 	fi
+
+# Point the local dev server at an Ollama running somewhere else — a
+# Colab/Kaggle GPU via cloudflared, or a teammate's machine. No code
+# change: OLLAMA_HOST is the only thing that moves.
+remote:
+	@if [ -z "$(URL)" ]; then \
+	    echo "Usage: make remote URL=https://xxx.trycloudflare.com [MODEL=qwen2.5:7b]"; \
+	    echo "Get the URL from notebooks/ollama_gpu_server.ipynb (step 6)."; \
+	    exit 1; \
+	fi
+	@echo "Checking $(URL) is reachable..."
+	@curl -sf --max-time 10 "$(URL)/api/tags" >/dev/null 2>&1 \
+	    && echo "Ollama responded." \
+	    || { echo "No response — is the tunnel cell still running?"; exit 1; }
+	MOCK_MODE=false OLLAMA_HOST=$(URL) OLLAMA_MODEL=$(MODEL) \
+	    uvicorn app.main:app --reload --port $(PORT)

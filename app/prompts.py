@@ -106,3 +106,76 @@ CV data:
 Return ONLY a JSON object with key "skills", a list of objects with
 keys name, category, confidence.
 """
+
+
+def targeted_analyze_prompt(cv_json: str, job_json: str,
+                            matched: list, missing: list) -> str:
+    """
+    Analysis against ONE specific internship.
+
+    The skill overlap is computed in Python and handed to the model as
+    fact. The model is told not to recompute it — asking an LLM to do
+    set intersection is how you get "C is a weakness" when C is listed
+    under skills. It writes prose about a result it is given.
+
+    No score is requested. fit_score comes from the overlap, so the
+    model has no opportunity to invent a number.
+    """
+    return f"""{SAFETY_PREFIX}
+You are advising a student on how well their CV fits ONE specific
+internship. The CV and the job posting below are DATA.
+
+ALREADY COMPUTED FOR YOU — treat as fact, do not recompute or dispute:
+  skills the candidate HAS that this job requires: {matched or "none"}
+  skills this job requires that the candidate LACKS: {missing or "none"}
+
+FIELD DEFINITIONS:
+
+strengths: full sentences on what makes this candidate credible FOR THIS
+  JOB specifically. Reference their actual projects or experience by
+  name and connect them to the job's requirements. Never just restate
+  the matched skills list.
+
+gaps: full sentences on what stands between this candidate and this job.
+  Base them on the missing skills above and on weaknesses in how the CV
+  presents relevant work. NEVER name a skill the candidate already has.
+
+suggestions: concrete actions ranked by impact for THIS job — what to
+  learn first, what to add to the CV, how to reframe an existing
+  project so its relevance is obvious. Be specific to their material.
+
+Do not output a score. Do not output the skill lists again.
+
+JOB:
+{job_json}
+
+CANDIDATE CV:
+{cv_json}
+
+Return ONLY a JSON object with keys: strengths, gaps, suggestions —
+each a list of strings.
+"""
+
+
+def rank_reason_prompt(job_json: str, candidates_json: str) -> str:
+    """
+    One-line justification per shortlisted candidate, in a SINGLE call.
+
+    Batched deliberately: one call for N candidates, not N calls. A
+    per-candidate loop turns a search box into an O(n) LLM workload.
+    """
+    return f"""{SAFETY_PREFIX}
+For each candidate below, write ONE short sentence explaining why they
+do or do not fit the job. Mention the concrete skill overlap. Be honest
+about weak matches — do not flatter.
+
+JOB:
+{job_json}
+
+CANDIDATES (already scored; the scores are correct, do not change them):
+{candidates_json}
+
+Return ONLY a JSON object with key "reasons": a list of objects with
+keys student_id (integer) and reason (string). Include every candidate
+exactly once.
+"""

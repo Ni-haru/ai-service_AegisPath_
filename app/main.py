@@ -30,10 +30,15 @@ from .models import (
 from . import prompts
 from .matching import rank_internships
 from .postcheck import sanitize_analysis
+from .targeted import (
+    TargetedAnalyzeRequest, TargetedAnalyzeResponse,
+    compute_coverage, fit_score, sanitize_targeted,
+)
 from .rank_models import RankStudentsRequest, RankStudentsResponse
 from .ranking import rank_students
+from .runtime import active_model, set_active_model, is_overridden
 from .ollama_client import (
-    generate_json, check_model, check_health, stream_generate,
+    generate_json, check_model, check_health, stream_generate, list_models,
     MOCK_ANALYZE, MOCK_SKILLS, mock_improve,
     OllamaError, OllamaUnavailable, OllamaModelNotFound,
     OllamaTimeout, OllamaBadOutput,
@@ -106,6 +111,7 @@ def root():
         "service": settings.SERVICE_NAME,
         "version": settings.VERSION,
         "mode": "mock" if settings.MOCK_MODE else "ollama",
+        "model": active_model(),
         "docs": "/docs",
         "ui": "/ui" if settings.ENABLE_UI else None,
         "endpoints": _route_list(),
@@ -150,7 +156,7 @@ async def readiness():
             "reason": f"cannot reach Ollama at {settings.OLLAMA_HOST}",
             "mock_mode": settings.MOCK_MODE,
             "ollama_host": settings.OLLAMA_HOST,
-            "model": settings.OLLAMA_MODEL,
+            "model": active_model(),
         })
 
     ready, reason = await check_model()
@@ -159,9 +165,78 @@ async def readiness():
         "reason": reason,
         "mock_mode": settings.MOCK_MODE,
         "ollama_host": settings.OLLAMA_HOST,
-        "model": settings.OLLAMA_MODEL,
+        "model": active_model(),
     }
     return JSONResponse(status_code=200 if ready else 503, content=body)
+
+
+@app.get("/ai/models", tags=["meta"])
+async def models():
+    """
+    What model is in use, and what else could be.
+
+    `available` is empty in mock mode — there is no Ollama to ask, and
+    inventing a list would imply a choice that does nothing.
+    """
+    available: list = []
+    error = None
+    if not settings.MOCK_MODE:
+        try:
+            available = await list_models()
+        except OllamaError as exc:
+            error = str(exc)
+
+    return {
+        "active": active_model(),
+        "configured": settings.OLLAMA_MODEL,
+        "overridden": is_overridden(),
+        "available": available,
+        "mock_mode": settings.MOCK_MODE,
+        "error": error,
+    }
+
+
+@app.post("/ai/models/active", tags=["meta"])
+async def set_model(payload: dict):
+    """
+    Switch models for this process, in memory only.
+
+    Dev-tool write path, so it is gated behind ENABLE_UI: mutable global
+    state driven by an unauthenticated request has no business in a
+    deployed service. The value is never persisted — restart and .env
+    wins again.
+    """
+    if not settings.ENABLE_UI:
+        raise HTTPException(status_code=404, detail="Not available")
+
+    name = (payload or {}).get("model", "").strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Body must be {\"model\": \"...\"}")
+
+    if settings.MOCK_MODE:
+        raise HTTPException(
+            status_code=409,
+            detail="MOCK_MODE is on, so no model is called. Set MOCK_MODE=false to switch models.",
+        )
+
+    # Validate against what is actually pulled — selecting a missing
+    # model would turn every later request into a 404 from Ollama.
+    try:
+        available = await list_models()
+    except OllamaError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    base = name.split(":")[0]
+    if not any(m == name or m.split(":")[0] == base for m in available):
+        raise HTTPException(
+            status_code=400,
+            detail=f"'{name}' is not pulled. Run: ollama pull {name} "
+                   f"(available: {', '.join(available) or 'none'})",
+        )
+
+    set_active_model(name)
+    logger.info("Active model switched to %s", name)
+    return {"active": active_model(), "overridden": is_overridden()}
 
 
 @app.post("/ai/cv/analyze", response_model=AnalyzeResponse, tags=["cv"])
@@ -221,6 +296,53 @@ async def analyze_cv_stream(req: AnalyzeRequest):
     return StreamingResponse(token_stream(), media_type="text/plain")
 
 
+@app.post("/ai/cv/analyze/for-job", response_model=TargetedAnalyzeResponse, tags=["cv"])
+async def analyze_cv_for_job(req: TargetedAnalyzeRequest):
+    """
+    Score a CV against ONE internship instead of in the abstract.
+
+    fit_score and coverage are computed in Python; only the prose is
+    generated. That means the number is reproducible across runs and
+    explainable to the student ("you have 3 of the 5 required skills"),
+    which a model-generated score is not.
+    """
+    coverage = compute_coverage(req.cv, req.internship)
+
+    mock = {
+        "strengths": [
+            "The containerisation work in your projects maps directly onto this role's Docker requirement."
+        ],
+        "gaps": [
+            f"This role expects {', '.join(coverage.missing_skills) or 'no further skills'}, which the CV does not evidence."
+        ],
+        "suggestions": [
+            "Lead your projects section with the work closest to this job, not chronologically."
+        ],
+    }
+
+    prompt = prompts.targeted_analyze_prompt(
+        req.cv.model_dump_json(),
+        req.internship.model_dump_json(),
+        coverage.matched_skills,
+        coverage.missing_skills,
+    )
+    data = await _call_model(prompt, mock)
+    data = sanitize_targeted(data, req.cv)
+
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=502, detail="Model returned an unexpected shape")
+
+    return TargetedAnalyzeResponse(
+        internship_id=req.internship.id,
+        internship_title=req.internship.title,
+        fit_score=fit_score(coverage),
+        coverage=coverage,
+        strengths=data.get("strengths", []),
+        gaps=data.get("gaps", []),
+        suggestions=data.get("suggestions", []),
+    )
+
+
 @app.post("/ai/recommend", response_model=RecommendResponse, tags=["recommend"])
 async def recommend(req: RecommendRequest):
     """Deterministic skill-overlap scoring — no LLM call, so no LLM failure modes."""
@@ -238,12 +360,54 @@ async def rank_candidates(req: RankStudentsRequest):
     stores it can tell what produced it.
     """
     ranked = rank_students(req.internship, req.students, req.min_score, req.limit)
+
+    # Explanations are optional and best-effort. Ranking is deterministic
+    # and already correct; a model failure must never take it down, so
+    # this is the one place a broad except is the right call.
+    unavailable = False
+    if req.explain_top and ranked:
+        try:
+            await _attach_reasons(req, ranked[: req.explain_top])
+        except Exception as exc:
+            logger.warning("Could not generate ranking explanations: %s", exc)
+            unavailable = True
+
     return RankStudentsResponse(
+        explanations_unavailable=unavailable,
         internship_id=req.internship.id,
         total_candidates=len(req.students),
         returned=len(ranked),
         ranked=ranked,
     )
+
+
+async def _attach_reasons(req, top) -> None:
+    """
+    One model call for the whole shortlist, not one per candidate.
+
+    A per-candidate loop would make a recruiter's search box cost N model
+    calls; batching keeps it at exactly one regardless of shortlist size.
+    """
+    candidates = json.dumps([
+        {"student_id": r.student_id, "score": r.score,
+         "matched_skills": r.matched_skills, "missing_skills": r.missing_skills}
+        for r in top
+    ])
+    mock = {"reasons": [
+        {"student_id": r.student_id,
+         "reason": f"Covers {len(r.matched_skills)} of "
+                   f"{len(r.matched_skills) + len(r.missing_skills)} required skills."}
+        for r in top
+    ]}
+
+    prompt = prompts.rank_reason_prompt(req.internship.model_dump_json(), candidates)
+    data = await generate_json(prompt, mock)
+
+    by_id = {r.student_id: r for r in top}
+    for entry in (data or {}).get("reasons", []):
+        item = by_id.get(entry.get("student_id"))
+        if item and isinstance(entry.get("reason"), str):
+            item.reason = entry["reason"].strip()
 
 
 # ------------------------------------------------------------- internals

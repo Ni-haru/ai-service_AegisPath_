@@ -36,6 +36,9 @@ class StudentRankItem(BaseModel):
     score: float = Field(ge=0.0, le=1.0)
     matched_skills: List[str]
     missing_skills: List[str]
+    # Filled only for the top `explain_top` candidates, and only when the
+    # model call succeeds. None is a normal value, not an error.
+    reason: Optional[str] = None
 
 
 class RankStudentsRequest(BaseModel):
@@ -43,6 +46,10 @@ class RankStudentsRequest(BaseModel):
     students: List[IdentifiedStudent] = Field(default_factory=list)
     min_score: float = Field(default=0.0, ge=0.0, le=1.0)
     limit: Optional[int] = Field(default=None, ge=1)
+    # Ask the model for a one-line justification for the top N only.
+    # Capped low on purpose: this is the one part of ranking that costs
+    # a model call, and a recruiter reads the first few results.
+    explain_top: int = Field(default=0, ge=0, le=10)
 
     @field_validator("students")
     @classmethod
@@ -53,6 +60,9 @@ class RankStudentsRequest(BaseModel):
 
 
 class RankStudentsResponse(BaseModel):
+    # True when explanations were requested but the model call failed.
+    # Ranking still succeeded — the caller should know the difference.
+    explanations_unavailable: bool = False
     # Provenance travels with the payload. Whoever stores this JSON can
     # tell what produced it and when, without a separate lookup.
     schema_version: str = SCHEMA_VERSION

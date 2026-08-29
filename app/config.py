@@ -11,6 +11,30 @@ just deployment config.
 """
 
 import os
+import pathlib
+
+
+def _load_dotenv() -> None:
+    """
+    Read .env into the environment, without adding a dependency.
+
+    Real environment variables always win: `MOCK_MODE=false make dev` and
+    docker-compose `environment:` must override the file, or the same
+    .env that helps you locally silently breaks the container.
+    """
+    path = pathlib.Path(__file__).resolve().parents[1] / ".env"
+    if not path.exists():
+        return
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip().strip('"').strip("'")
+        os.environ.setdefault(key, value)   # setdefault, not assignment
+
+
+_load_dotenv()
 
 
 def _bool(name: str, default: bool) -> bool:

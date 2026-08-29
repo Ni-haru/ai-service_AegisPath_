@@ -13,6 +13,7 @@ from typing import AsyncIterator
 import httpx
 
 from .config import settings
+from .runtime import active_model
 
 logger = logging.getLogger("ai-service.ollama")
 
@@ -144,13 +145,13 @@ async def check_model() -> tuple[bool, str]:
     except OllamaError as exc:
         return False, str(exc)
 
-    if not _model_is_present(settings.OLLAMA_MODEL, available):
+    if not _model_is_present(active_model(), available):
         return False, (
-            f"model '{settings.OLLAMA_MODEL}' is not pulled. "
-            f"Run: ollama pull {settings.OLLAMA_MODEL} "
+            f"model '{active_model()}' is not pulled. "
+            f"Run: ollama pull {active_model()} "
             f"(available: {', '.join(available) or 'none'})"
         )
-    return True, f"model '{settings.OLLAMA_MODEL}' ready"
+    return True, f"model '{active_model()}' ready"
 
 
 async def generate_json(prompt: str, mock_response: dict) -> dict:
@@ -166,7 +167,7 @@ async def generate_json(prompt: str, mock_response: dict) -> dict:
 
     url = f"{settings.OLLAMA_HOST}/api/generate"
     payload = {
-        "model": settings.OLLAMA_MODEL,
+        "model": active_model(),
         "prompt": prompt,
         "stream": False,
         "format": "json",          # ask Ollama to constrain output to JSON
@@ -178,7 +179,7 @@ async def generate_json(prompt: str, mock_response: dict) -> dict:
             resp = await client.post(url, json=payload)
     except httpx.TimeoutException as exc:
         raise OllamaTimeout(
-            f"Model '{settings.OLLAMA_MODEL}' did not respond within "
+            f"Model '{active_model()}' did not respond within "
             f"{settings.OLLAMA_READ_TIMEOUT}s"
         ) from exc
     except httpx.HTTPError as exc:
@@ -190,8 +191,8 @@ async def generate_json(prompt: str, mock_response: dict) -> dict:
     # THE 404 CASE: Ollama is alive but the model was never pulled.
     if resp.status_code == 404:
         raise OllamaModelNotFound(
-            f"Ollama has no model named '{settings.OLLAMA_MODEL}'. "
-            f"Pull it first: ollama pull {settings.OLLAMA_MODEL}"
+            f"Ollama has no model named '{active_model()}'. "
+            f"Pull it first: ollama pull {active_model()}"
         )
 
     if resp.status_code >= 400:
@@ -215,13 +216,13 @@ async def stream_generate(prompt: str) -> AsyncIterator[str]:
         return
 
     url = f"{settings.OLLAMA_HOST}/api/generate"
-    payload = {"model": settings.OLLAMA_MODEL, "prompt": prompt, "stream": True}
+    payload = {"model": active_model(), "prompt": prompt, "stream": True}
     async with httpx.AsyncClient(timeout=_timeout()) as client:
         async with client.stream("POST", url, json=payload) as resp:
             if resp.status_code == 404:
                 raise OllamaModelNotFound(
-                    f"Ollama has no model named '{settings.OLLAMA_MODEL}'. "
-                    f"Pull it first: ollama pull {settings.OLLAMA_MODEL}"
+                    f"Ollama has no model named '{active_model()}'. "
+                    f"Pull it first: ollama pull {active_model()}"
                 )
             async for line in resp.aiter_lines():
                 if not line:

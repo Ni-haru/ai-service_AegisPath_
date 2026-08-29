@@ -54,8 +54,37 @@
     font-size: 12px;
     color: var(--ink-dim);
   }
-  header .mode {
+  .sr {
+    position: absolute; width: 1px; height: 1px;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
+  }
+  .modelbar {
     margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .modelbar select {
+    font-family: var(--mono);
+    font-size: 12px;
+    padding: 3px 8px;
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+    background: var(--panel);
+    color: var(--ink);
+    cursor: pointer;
+    max-width: 210px;
+  }
+  .modelbar select:disabled { opacity: 0.55; cursor: not-allowed; }
+  .modelnote {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--ink-dim);
+    max-width: 260px;
+  }
+  .modelnote[data-warn="true"] { color: var(--warn); }
+  header .mode {
     font-family: var(--mono);
     font-size: 12px;
     padding: 3px 9px;
@@ -263,7 +292,12 @@
 <header>
   <h1>ai-service bench</h1>
   <span class="meta" id="version">connecting…</span>
-  <span class="mode" id="mode">mode: ?</span>
+  <div class="modelbar">
+    <span class="mode" id="mode">mode: ?</span>
+    <label class="sr" for="model">Active model</label>
+    <select id="model" title="Model used for requests"><option>loading…</option></select>
+    <span class="modelnote" id="modelnote"></span>
+  </div>
 </header>
 
 <main>
@@ -465,7 +499,72 @@ async function probe() {
   } catch {
     $("version").textContent = "service unreachable";
   }
+  loadModels();
 }
+
+// Which model is answering, and what else is pulled.
+async function loadModels() {
+  const sel = $("model");
+  const note = $("modelnote");
+  try {
+    const d = await (await fetch("/ai/models")).json();
+
+    if (d.mock_mode) {
+      // Switching is meaningless with no model in the loop — say so
+      // rather than offering a control that quietly does nothing.
+      sel.innerHTML = `<option>${d.active}</option>`;
+      sel.disabled = true;
+      note.dataset.warn = "true";
+      note.textContent = "mock mode — canned replies, model not called";
+      return;
+    }
+
+    if (d.error) {
+      sel.innerHTML = `<option>${d.active}</option>`;
+      sel.disabled = true;
+      note.dataset.warn = "true";
+      note.textContent = "Ollama unreachable";
+      return;
+    }
+
+    const options = d.available.length ? d.available : [d.active];
+    sel.innerHTML = options
+      .map(m => `<option value="${m}"${m.split(":")[0] === d.active.split(":")[0] ? " selected" : ""}>${m}</option>`)
+      .join("");
+    sel.disabled = false;
+    note.dataset.warn = "false";
+    note.textContent = d.overridden ? `overriding .env (${d.configured})` : "";
+  } catch {
+    sel.innerHTML = "<option>unknown</option>";
+    sel.disabled = true;
+  }
+}
+
+$("model").onchange = async e => {
+  const chosen = e.target.value;
+  const note = $("modelnote");
+  note.dataset.warn = "false";
+  note.textContent = "switching…";
+  try {
+    const r = await fetch("/ai/models/active", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: chosen }),
+    });
+    const d = await r.json();
+    if (!r.ok) {
+      note.dataset.warn = "true";
+      note.textContent = d.detail || "could not switch";
+      loadModels();          // snap the dropdown back to reality
+      return;
+    }
+    note.textContent = `now using ${d.active}`;
+    setTimeout(loadModels, 1200);
+  } catch {
+    note.dataset.warn = "true";
+    note.textContent = "switch failed";
+  }
+};
 
 $("send").onclick = send;
 $("reset").onclick = () => select(current);
