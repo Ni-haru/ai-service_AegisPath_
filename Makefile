@@ -6,7 +6,7 @@
 # PHONY tells make these are commands, not files to build.
 # Without it, a file called "test" would silently prevent `make test` from running.
 
-.PHONY: help setup setup-pull install dev dev-bg dev-logs dev-stop test lint clean contracts ui remote \
+.PHONY: help doctor setup setup-pull install dev dev-bg dev-logs dev-stop test lint clean contracts ui remote \
         build run run-ollama stop logs shell \
         pull-model health ready
 
@@ -25,6 +25,7 @@ MODEL   ?= llama3.2
 help:
 	@echo ""
 	@echo "  Setup"
+	@echo "    make doctor        check this machine can run the project"
 	@echo "    make setup         detect CPU/GPU/Ollama and write .env"
 	@echo "    make setup-pull    same, and pull the chosen model"
 	@echo ""
@@ -48,6 +49,7 @@ help:
 	@echo ""
 	@echo "  Docker (real Ollama)"
 	@echo "    make run-ollama    start Ollama + ai-service with real model"
+	@echo "    make run-gpu       same, but give Ollama the GPU (needs NVIDIA toolkit)"
 	@echo "    make pull-model    pull \$(MODEL) into the Ollama volume"
 	@echo ""
 	@echo "  Health checks"
@@ -64,6 +66,9 @@ help:
 	@echo ""
 
 # ------------------------------------------------------------------ dev
+
+doctor:
+	python3 scripts/setup_env.py --dry-run
 
 setup:
 	python3 scripts/setup_env.py --force
@@ -225,3 +230,26 @@ remote:
 	    || { echo "No response — is the tunnel cell still running?"; exit 1; }
 	MOCK_MODE=false OLLAMA_HOST=$(URL) OLLAMA_MODEL=$(MODEL) \
 	    uvicorn app.main:app --reload --port $(PORT)
+
+# Ollama with GPU access. Requires the NVIDIA Container Toolkit on the
+# host — without it, --gpus is rejected by the daemon. On WSL2 the
+# driver is installed on the WINDOWS side, not inside the distro.
+run-gpu: build
+	@docker info 2>/dev/null | grep -qi nvidia \
+	    || echo "Warning: NVIDIA runtime not visible to Docker. If this fails, install the NVIDIA Container Toolkit."
+	docker rm -f $(NAME) ollama 2>/dev/null || true
+	docker network inspect $(NETWORK) >/dev/null 2>&1 || docker network create $(NETWORK)
+	docker volume inspect $(VOLUME)  >/dev/null 2>&1 || docker volume create $(VOLUME)
+	docker run -d --name ollama --gpus all \
+	    --network $(NETWORK) -v $(VOLUME):/root/.ollama -p 11434:11434 ollama/ollama
+	@echo "Waiting for Ollama..."
+	@for i in $$(seq 1 30); do docker exec ollama ollama list >/dev/null 2>&1 && break; sleep 2; done
+	@docker exec ollama nvidia-smi >/dev/null 2>&1 \
+	    && echo "GPU visible inside the container." \
+	    || echo "No GPU inside the container — it will run on CPU."
+	$(MAKE) pull-model
+	docker run -d --name $(NAME) \
+	    --network $(NETWORK) -p $(PORT):8000 \
+	    -e MOCK_MODE=false -e OLLAMA_HOST=http://ollama:11434 -e OLLAMA_MODEL=$(MODEL) \
+	    --restart unless-stopped $(IMAGE)
+	@echo "Ready → http://localhost:$(PORT)/health/ready"

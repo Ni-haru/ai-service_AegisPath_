@@ -152,7 +152,15 @@ def main() -> int:
     running = ollama_running(args.host) if has_ollama else False
     has_docker = shutil.which("docker") is not None
 
-    print(f"\n  os           {os_name}")
+    py = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    print(f"\n  python       {py}")
+    if sys.version_info >= (3, 14):
+        print("               3.14+ needs pydantic>=2.12 and fastapi>=0.119.1.")
+        print("               If pip tries to COMPILE pydantic-core, your pins are too old.")
+        print("               Easiest fix: use Docker (make run) — host Python is irrelevant.")
+    elif sys.version_info < (3, 10):
+        print("               Too old — this project needs 3.10+. Use Docker instead.")
+    print(f"  os           {os_name}")
     print(f"  gpu          {gpu_name + f' ({vram/1024:.1f} GB)' if has_gpu else 'none detected'}")
     print(f"  ollama       {'installed' if has_ollama else 'not installed'}"
           f"{' and running' if running else (' (not running)' if has_ollama else '')}")

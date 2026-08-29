@@ -1,6 +1,14 @@
+# The image pins Python, so it does not matter what the host has —
+# 3.10, 3.14, or nothing at all. This is the fix for "works on my
+# machine": the container IS the environment.
+#
+# 3.12 is deliberate: mature wheel coverage for every dependency here.
+# Override to test another: docker build --build-arg PYTHON_VERSION=3.14 .
+#
 # Slim, not alpine: alpine uses musl libc, which forces slow source
 # builds for some Python wheels. slim is Debian-based and just works.
-FROM python:3.12-slim
+ARG PYTHON_VERSION=3.12
+FROM python:${PYTHON_VERSION}-slim
 
 # PYTHONDONTWRITEBYTECODE: no .pyc clutter in the image layers.
 # PYTHONUNBUFFERED: logs reach docker logs immediately instead of

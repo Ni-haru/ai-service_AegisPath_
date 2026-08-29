@@ -1,5 +1,16 @@
-fastapi==0.115.6
-uvicorn[standard]==0.34.0
-pydantic==2.10.4
-httpx==0.28.1
-prometheus-fastapi-instrumentator==7.0.2
+# Floors, not exact pins.
+#
+# Exact pins broke on a teammate's Python 3.14 machine: pydantic 2.10.4
+# has no 3.14 wheels, so pip fell back to compiling pydantic-core from
+# Rust source and the install failed. These floors are the first
+# releases that support 3.14 while still working on 3.10+, so the same
+# file resolves on every machine in the team.
+#
+# The Docker image is what pins versions for reproducibility. For a
+# frozen local set: pip freeze > requirements.lock.txt
+
+fastapi>=0.119.1        # 3.14 support + the pydantic-v1 warning fix
+pydantic>=2.12          # first release with Python 3.14 support
+uvicorn[standard]>=0.34
+httpx>=0.28
+prometheus-fastapi-instrumentator>=7.0
