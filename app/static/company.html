@@ -188,9 +188,14 @@
       <span class="val" id="minval">0%</span>
     </div>
     <div class="row">
-      <span class="lbl">Explain top</span>
-      <input type="number" id="explain" min="0" max="10" value="3">
-      <span class="val" style="color:var(--ink-dim)">0 = off</span>
+      <span class="lbl">Show top</span>
+      <input type="number" id="limit" min="0" max="50" placeholder="all">
+      <span class="val" style="color:var(--ink-dim)">candidates (blank = all)</span>
+    </div>
+    <div class="row">
+      <span class="lbl">Write reasons for</span>
+      <input type="number" id="explain" min="0" max="10" value="0">
+      <span class="val" style="color:var(--ink-dim)">of them — calls the model, slow</span>
     </div>
 
     <div class="row">
@@ -316,6 +321,7 @@ async function rank() {
         // keeps one object per candidate on this side.
         students: POOL,
         min_score: Number($("minscore").value) / 100,
+        limit: Number($("limit").value) || null,
         explain_top: Number($("explain").value) || 0,
       }),
     });
@@ -336,13 +342,19 @@ async function rank() {
 }
 
 function render(data, offer, ms) {
+  const explained = data.ranked.filter(r => r.reason).length;
   $("resulthead").textContent =
-    `Ranking — ${offer.title || "offer"} · ${data.returned} of ${data.total_candidates}`;
+    `Ranking — ${offer.title || "offer"} · showing ${data.returned} of ${data.total_candidates}`;
 
   if (data.explanations_unavailable) {
-    setStatus(`${ms} ms · ranked, but the model could not write explanations`, "warn");
+    setStatus(
+      `${ms} ms · ranking is correct, but the model timed out writing reasons. ` +
+      `Ranking itself never calls the model — set "write reasons for" to 0 for instant results.`,
+      "warn");
+  } else if (explained) {
+    setStatus(`${ms} ms · ${data.returned} shown, ${explained} with written reasons`);
   } else {
-    setStatus(`${ms} ms · ${data.returned} candidates above the threshold`);
+    setStatus(`${ms} ms · ${data.returned} of ${data.total_candidates} candidates shown`);
   }
 
   if (!data.ranked.length) {
@@ -431,7 +443,8 @@ $("reset").onclick = () => {
   $("offerpicker").value = "";
   $("offer").value = JSON.stringify(DEFAULT_OFFER, null, 2);
   $("minscore").value = 0; $("minval").textContent = "0%";
-  $("explain").value = 3;
+  $("limit").value = "";
+  $("explain").value = 0;
   $("results").innerHTML = `<p class="empty">No ranking yet.</p>`;
   $("resulthead").textContent = "Ranking";
   loadOffers();

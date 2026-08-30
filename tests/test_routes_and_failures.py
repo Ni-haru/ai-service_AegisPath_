@@ -513,3 +513,48 @@ def test_both_benches_disappear_when_ui_disabled(monkeypatch):
 def test_benches_link_to_each_other():
     assert '/ui/company' in client.get("/ui").text
     assert 'href="/ui"' in client.get("/ui/company").text
+
+
+
+
+# --- limit vs explain_top are different knobs ---
+
+_JOB = {"id": 1, "title": "AI", "required_skills": ["python", "docker"]}
+_STUDENTS = [{"id": 1, "skills": ["python", "docker"]}, {"id": 2, "skills": ["python"]},
+             {"id": 3, "skills": ["docker"]}, {"id": 4, "skills": ["java"]}]
+
+
+def test_explain_top_does_not_shorten_the_list():
+    """The bug this guards: asking for 3 reasons returned all 4 candidates,
+    which read as 'I said 3 and got 4'. explain_top annotates, limit truncates."""
+    d = client.post("/ai/rank/students", json={
+        "internship": _JOB, "students": _STUDENTS, "explain_top": 3}).json()
+    assert d["returned"] == 4
+    assert sum(1 for r in d["ranked"] if r["reason"]) == 3
+
+
+def test_limit_shortens_the_list():
+    d = client.post("/ai/rank/students", json={
+        "internship": _JOB, "students": _STUDENTS, "limit": 3}).json()
+    assert d["returned"] == 3
+    assert d["total_candidates"] == 4      # total still reports the full pool
+
+
+def test_limit_and_explain_top_compose():
+    d = client.post("/ai/rank/students", json={
+        "internship": _JOB, "students": _STUDENTS, "limit": 2, "explain_top": 1}).json()
+    assert d["returned"] == 2
+    assert sum(1 for r in d["ranked"] if r["reason"]) == 1
+
+
+def test_min_score_filters_before_limit_applies():
+    d = client.post("/ai/rank/students", json={
+        "internship": _JOB, "students": _STUDENTS, "min_score": 0.5, "limit": 10}).json()
+    assert all(r["score"] >= 0.5 for r in d["ranked"])
+    assert d["returned"] == 3          # the java-only candidate scores 0
+
+
+def test_company_bench_exposes_both_controls_distinctly():
+    html = client.get("/ui/company").text
+    assert 'id="limit"' in html and 'id="explain"' in html
+    assert "Show top" in html and "Write reasons for" in html

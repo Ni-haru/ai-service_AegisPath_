@@ -58,8 +58,17 @@
     position: absolute; width: 1px; height: 1px;
     overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
   }
-  .modelbar {
+  .switch {
     margin-left: auto;
+    font-family: var(--mono); font-size: 12px;
+    display: flex; gap: 6px; align-items: center;
+  }
+  .switch a {
+    padding: 3px 10px; border: 1px solid var(--rule); border-radius: 2px;
+    background: var(--panel); color: var(--ink); text-decoration: none;
+  }
+  .switch a[aria-current="page"] { background: var(--ink); color: var(--panel); border-color: var(--ink); }
+  .modelbar {
     display: flex;
     align-items: center;
     gap: 10px;
@@ -292,6 +301,10 @@
 <header>
   <h1>ai-service bench</h1>
   <span class="meta" id="version">connecting…</span>
+  <nav class="switch">
+    <a href="/ui" aria-current="page">student</a>
+    <a href="/ui/company">company</a>
+  </nav>
   <div class="modelbar">
     <span class="mode" id="mode">mode: ?</span>
     <label class="sr" for="model">Active model</label>
@@ -446,6 +459,11 @@ async function send() {
   }
 
   $("send").disabled = true;
+  // Immediate feedback: without this, a slow generation call and a
+  // dead connection look identical for up to two minutes — the panel
+  // just sits there. Real models genuinely take a few seconds; this
+  // is what tells you it's working, not stuck.
+  show("…", `${ep.method} ${ep.path}`, "waiting on the model…", "", "live");
   const started = performance.now();
 
   try {

@@ -120,13 +120,18 @@ def choose(has_gpu: bool, vram_mb: int, has_ollama: bool) -> tuple[bool, str, st
     )
 
 
-def render_env(mock: bool, model: str, host: str) -> str:
+def render_env(mock: bool, model: str, host: str, compact: bool = False) -> str:
     return f"""# Written by scripts/setup_env.py — safe to edit by hand.
 # Not committed: this describes THIS machine, not the project.
 
 MOCK_MODE={str(mock).lower()}
 OLLAMA_HOST={host}
 OLLAMA_MODEL={model}
+
+# No GPU detected: shorter prompts, because prompt evaluation is
+# most of the request time on CPU. Set to false for better output
+# once you are on a GPU.
+COMPACT_PROMPTS={str(compact).lower()}
 
 CORS_ORIGINS=http://localhost:3000
 LOG_LEVEL=INFO
@@ -186,7 +191,7 @@ def main() -> int:
         print(f"  {ENV_PATH.name} already exists. Re-run with --force to overwrite.\n")
         return 0
 
-    ENV_PATH.write_text(render_env(mock, model, args.host))
+    ENV_PATH.write_text(render_env(mock, model, args.host, compact=not has_gpu))
     print(f"  Wrote {ENV_PATH.relative_to(ROOT)}\n")
 
     if args.pull and has_ollama:

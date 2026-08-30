@@ -14,54 +14,29 @@ CV. Only output valid JSON matching the requested schema, nothing else.
 """
 
 
-def analyze_prompt(cv_json: str) -> str:
+def analyze_prompt(cv_json: str, compact: bool = False) -> str:
     """
-    Field definitions + a scoring rubric + one worked example.
+    Field definitions + a scoring rubric, optionally + a worked example.
 
     Naming the keys is not enough: a small model asked for "strengths"
     and "weaknesses" will happily sort the skills list into good ones
-    and bad ones. Each field below says what it means, what it is NOT,
-    and the rubric anchors the score so it stops defaulting to 0.
+    and bad ones. Each field says what it means, what it is NOT, and the
+    rubric anchors the score so it stops defaulting to 0.
+
+    compact=True drops the worked example. That example is ~65% of the
+    prompt, and on CPU prompt evaluation dominates total latency — the
+    full version measured 3.7x the tokens of the original and pushed a
+    9-second request past a 120-second timeout on the same hardware. The
+    field definitions are what actually fixed the "C is a weakness" bug,
+    so they stay in both variants; only the demonstration is dropped.
     """
-    return f"""{SAFETY_PREFIX}
-You are reviewing a student's CV for AI, cybersecurity and backend
-internships. Judge how well the CV is WRITTEN and what it is MISSING.
-You are not grading the person.
-
-FIELD DEFINITIONS — follow exactly:
-
-score: integer 0-100, how ready this CV is to send to an employer.
-  0-20   almost empty, no projects or skills
-  21-40  has content but no detail, no outcomes, vague wording
-  41-60  real projects and skills, but no measurable results
-  61-80  clear projects with some evidence of impact
-  81-100 specific, quantified, targeted at the role
-  Never return 0 unless every section is empty.
-
-strengths: full sentences about what this CV does WELL — a relevant
-  project, a useful skill combination, evidence of real systems work.
-  NOT a copy of the skills list. Each item must be a sentence.
-
-weaknesses: full sentences about problems with the CV ITSELF — missing
-  detail, no measurable outcomes, unexplained entries, gaps.
-  NEVER list a skill the candidate already has. Having a skill is
-  never a weakness. Write about what is absent or unclear, not about
-  which technologies are listed.
-
-missing_skills: technologies NOT already in the CV that would strengthen
-  it for AI/cybersecurity/backend internships. Never repeat anything
-  that already appears in the candidate's skills.
-
-suggestions: concrete rewrites the student can act on today. Say what to
-  change, not that they should "add more". Reference their actual
-  projects by name.
-
+    example = "" if compact else """
 EXAMPLE
 Input CV:
-{{"education": ["State Technical Institute"], "skills": ["Java", "Git"],
-  "projects": ["chat app: university project"], "experience": ["waiter"]}}
+{"education": ["State Technical Institute"], "skills": ["Java", "Git"],
+  "projects": ["chat app: university project"], "experience": ["waiter"]}
 Correct output:
-{{"score": 38,
+{"score": 38,
   "strengths": ["A working chat application shows practical networking and concurrency experience.",
                 "Version control is listed, which many student CVs omit."],
   "weaknesses": ["The chat app entry gives no detail on scale, protocol or what problem it solved.",
@@ -70,8 +45,34 @@ Correct output:
   "missing_skills": ["Docker", "Linux", "SQL"],
   "suggestions": ["Expand the chat app entry: state the protocol, how many concurrent users it handled, and what was hard about it.",
                   "Reframe the waiter role around reliability under pressure and communication, or drop it.",
-                  "Add how you tested the chat app, even if it was manual."]}}
+                  "Add how you tested the chat app, even if it was manual."]}
+"""
 
+    return f"""{SAFETY_PREFIX}
+You are reviewing a student's CV for AI, cybersecurity and backend
+internships. Judge how well the CV is WRITTEN and what it is MISSING.
+You are not grading the person.
+
+FIELD DEFINITIONS — follow exactly:
+
+score: integer 0-100, how ready this CV is to send to an employer.
+  0-20 almost empty; 21-40 content but vague; 41-60 real projects but no
+  measurable results; 61-80 clear projects with evidence of impact;
+  81-100 specific, quantified, targeted.
+  Never return 0 unless every section is empty.
+
+strengths: full sentences about what this CV does WELL. NOT a copy of
+  the skills list.
+
+weaknesses: full sentences about problems with the CV ITSELF — missing
+  detail, no outcomes, unexplained entries. NEVER list a skill the
+  candidate already has. Having a skill is never a weakness.
+
+missing_skills: technologies NOT already in the CV that would strengthen
+  it. Never repeat anything already in the candidate's skills.
+
+suggestions: concrete rewrites referencing their actual projects by name.
+{example}
 Now analyze this CV:
 {cv_json}
 

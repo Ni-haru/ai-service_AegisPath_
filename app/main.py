@@ -272,7 +272,8 @@ async def set_model(payload: dict):
 async def analyze_cv(req: AnalyzeRequest):
     # prompts.* take a JSON *string*, not the model object — the CV is
     # serialised once here and passed through as opaque data.
-    prompt = prompts.analyze_prompt(req.cv.model_dump_json())
+    prompt = prompts.analyze_prompt(req.cv.model_dump_json(),
+                                    compact=settings.COMPACT_PROMPTS)
     data = await _call_model(prompt, MOCK_ANALYZE)
     # Drop output that contradicts the input before it reaches the caller.
     data, _ = sanitize_analysis(data, req.cv)
@@ -311,7 +312,8 @@ async def analyze_cv_stream(req: AnalyzeRequest):
     scale, but that's the reason to switch if the frontend ever parses
     the stream rather than just displaying it.
     """
-    prompt = prompts.analyze_prompt(req.cv.model_dump_json())
+    prompt = prompts.analyze_prompt(req.cv.model_dump_json(),
+                                    compact=settings.COMPACT_PROMPTS)
 
     async def token_stream():
         try:

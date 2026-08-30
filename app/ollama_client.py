@@ -89,6 +89,7 @@ def mock_improve(section: str, content: str) -> dict:
 # ---------- client ----------
 
 def _timeout() -> httpx.Timeout:
+    """For actual generation — genuinely needs up to OLLAMA_READ_TIMEOUT."""
     return httpx.Timeout(
         connect=settings.OLLAMA_CONNECT_TIMEOUT,
         read=settings.OLLAMA_READ_TIMEOUT,
@@ -97,15 +98,39 @@ def _timeout() -> httpx.Timeout:
     )
 
 
+def _probe_timeout() -> httpx.Timeout:
+    """
+    For /api/tags — list_models() and check_health().
+
+    These run on every /ui page load (via /ai/models) and every
+    /health/ready call. If they shared _timeout()'s long read window, a
+    backend that's connected but not responding — a Colab/Kaggle tunnel
+    whose Ollama process died while cloudflared kept running is the
+    common case — makes the page itself hang for up to two minutes
+    before showing anything. A liveness check that's as slow as the
+    thing it's checking defeats the purpose of having one.
+    """
+    return httpx.Timeout(
+        connect=settings.OLLAMA_CONNECT_TIMEOUT,
+        read=settings.OLLAMA_CONNECT_TIMEOUT,
+        write=settings.OLLAMA_CONNECT_TIMEOUT,
+        pool=settings.OLLAMA_CONNECT_TIMEOUT,
+    )
+
+
 async def list_models() -> list[str]:
     """Names of models actually pulled. Used by the readiness probe."""
     url = f"{settings.OLLAMA_HOST}/api/tags"
     try:
-        async with httpx.AsyncClient(timeout=_timeout()) as client:
+        async with httpx.AsyncClient(timeout=_probe_timeout()) as client:
             resp = await client.get(url)
             resp.raise_for_status()
     except httpx.TimeoutException as exc:
-        raise OllamaTimeout(f"Timed out listing models at {url}") from exc
+        raise OllamaTimeout(
+            f"Ollama at {settings.OLLAMA_HOST} did not answer /api/tags within "
+            f"{settings.OLLAMA_CONNECT_TIMEOUT}s. It's reachable but not responding — "
+            f"check whether the process behind the tunnel is still alive."
+        ) from exc
     except httpx.HTTPError as exc:
         raise OllamaUnavailable(f"Cannot reach Ollama at {settings.OLLAMA_HOST}") from exc
 
@@ -171,7 +196,20 @@ async def generate_json(prompt: str, mock_response: dict) -> dict:
         "prompt": prompt,
         "stream": False,
         "format": "json",          # ask Ollama to constrain output to JSON
-        "options": {"temperature": 0.2},
+        # keep_alive: hold the model in VRAM between requests. Ollama's
+        # default unloads after 5 minutes, so an idle demo pays the full
+        # multi-second (or on CPU, multi-minute) load cost again on the
+        # next request — which reads as a random hang.
+        "keep_alive": "30m",
+        "options": {
+            "temperature": 0.2,
+            # num_predict caps output length. Without it a model that
+            # fails to emit a closing brace keeps generating until the
+            # context is full, which is one way a request that should
+            # take 3s hits a 120s timeout instead. Our largest response
+            # (analyze: 5 fields) fits comfortably under this.
+            "num_predict": 800,
+        },
     }
 
     try:
@@ -180,7 +218,10 @@ async def generate_json(prompt: str, mock_response: dict) -> dict:
     except httpx.TimeoutException as exc:
         raise OllamaTimeout(
             f"Model '{active_model()}' did not respond within "
-            f"{settings.OLLAMA_READ_TIMEOUT}s"
+            f"{settings.OLLAMA_READ_TIMEOUT}s. A 7-8B model on a GPU answers in "
+            f"seconds, so this usually means Ollama is running on CPU — check "
+            f"'ollama ps' and look for 100% GPU in the PROCESSOR column. "
+            f"Otherwise use a smaller model or raise OLLAMA_READ_TIMEOUT."
         ) from exc
     except httpx.HTTPError as exc:
         raise OllamaUnavailable(

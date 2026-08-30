@@ -93,6 +93,12 @@ class Settings:
         if o.strip()
     ]
 
+    # Drop the worked example from prompts. Saves ~40% of prompt tokens,
+    # which on CPU is most of the request time — prompt evaluation
+    # dominates when there is no GPU. Costs some output quality, so it
+    # is off by default and setup_env.py enables it on CPU-only machines.
+    COMPACT_PROMPTS: bool = _bool("COMPACT_PROMPTS", False)
+
     # Development test bench at /ui. Turn off anywhere externally reachable.
     ENABLE_UI: bool = _bool("ENABLE_UI", True)
 
