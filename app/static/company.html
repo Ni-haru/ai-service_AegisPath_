@@ -133,6 +133,18 @@
   .chip.has  { border-color: var(--ok);  color: var(--ok); }
   .chip.lack { border-color: var(--err); color: var(--err); }
   .chip.flag { border-color: var(--warn); color: var(--warn); font-weight: 600; }
+  .chip.claim { border-color: var(--warn); color: var(--warn); }
+  .warn {
+    border: 1px solid var(--warn); border-radius: 2px;
+    padding: 7px 10px; margin: 8px 0;
+    font-size: 12.5px; color: var(--warn);
+  }
+  .warn strong { display: block; font-family: var(--mono); font-size: 11px;
+                 letter-spacing: 0.06em; text-transform: uppercase; margin-bottom: 3px; }
+  .scores {
+    font-family: var(--mono); font-size: 11px; color: var(--ink-dim);
+    margin-bottom: 7px;
+  }
 
   .reason { font-size: 13px; margin: 6px 0 9px; }
   .detail {
@@ -160,7 +172,8 @@
   <h1>company bench</h1>
   <span class="meta" id="version">connecting…</span>
   <nav class="switch">
-    <a href="/ui">student</a>
+    <a href="/ui">bench</a>
+    <a href="/ui/search">search</a>
     <a href="/ui/company" aria-current="page">company</a>
   </nav>
 </header>
@@ -191,6 +204,14 @@
       <span class="lbl">Show top</span>
       <input type="number" id="limit" min="0" max="50" placeholder="all">
       <span class="val" style="color:var(--ink-dim)">candidates (blank = all)</span>
+    </div>
+    <div class="row">
+      <span class="lbl">Rank by</span>
+      <select id="rankby" style="flex:1">
+        <option value="skills">Skills listed</option>
+        <option value="evidence">Skills evidenced in projects</option>
+        <option value="combined">Combined (skills + evidence + depth)</option>
+      </select>
     </div>
     <div class="row">
       <span class="lbl">Write reasons for</span>
@@ -322,6 +343,7 @@ async function rank() {
         students: POOL,
         min_score: Number($("minscore").value) / 100,
         limit: Number($("limit").value) || null,
+        rank_by: $("rankby").value,
         explain_top: Number($("explain").value) || 0,
       }),
     });
@@ -379,7 +401,20 @@ function render(data, offer, ms) {
           <span class="pct">${pct}%</span>
         </div>
         <div class="bar"><span style="width:${pct}%"></span></div>
+        <div class="scores">
+          skills ${Math.round(r.score * 100)}% ·
+          evidenced ${Math.round(r.evidence_score * 100)}% ·
+          depth ${Math.round(r.depth_score * 100)}% ·
+          combined ${Math.round(r.combined_score * 100)}%
+        </div>
         <div class="chips">${chips}</div>
+        ${r.claimed_only && r.claimed_only.length ? `<div class="scores">claimed but not evidenced: ${
+          r.claimed_only.map(s => `<span class="chip claim">${s}</span>`).join(" ")}</div>` : ""}
+        ${r.content_warnings && r.content_warnings.length ? `<div class="warn">
+          <strong>⚠ content warning — ranked normally, not filtered</strong>
+          ${r.content_warnings.join("; ")}. Scores are computed in Python, so this
+          text could not influence them.
+        </div>` : ""}
         ${r.reason ? `<p class="reason">${r.reason}</p>` : ""}
         <button class="tiny drill" data-id="${r.student_id}">why this fit?</button>
         <div class="detail" id="d${r.student_id}"></div>
@@ -444,6 +479,7 @@ $("reset").onclick = () => {
   $("offer").value = JSON.stringify(DEFAULT_OFFER, null, 2);
   $("minscore").value = 0; $("minval").textContent = "0%";
   $("limit").value = "";
+  $("rankby").value = "skills";
   $("explain").value = 0;
   $("results").innerHTML = `<p class="empty">No ranking yet.</p>`;
   $("resulthead").textContent = "Ranking";

@@ -6,7 +6,7 @@
 # PHONY tells make these are commands, not files to build.
 # Without it, a file called "test" would silently prevent `make test` from running.
 
-.PHONY: help doctor setup setup-pull install dev dev-bg dev-logs dev-stop test lint clean contracts ui remote \
+.PHONY: help layout check-port doctor gpu-check smoke smoke-real setup setup-pull install dev dev-bg dev-logs dev-stop test lint clean contracts ui remote \
         build run run-ollama stop logs shell \
         pull-model health ready
 
@@ -26,6 +26,7 @@ help:
 	@echo ""
 	@echo "  Setup"
 	@echo "    make doctor        check this machine can run the project"
+	@echo "    make gpu-check     find which layer is dropping the GPU"
 	@echo "    make setup         detect CPU/GPU/Ollama and write .env"
 	@echo "    make setup-pull    same, and pull the chosen model"
 	@echo ""
@@ -36,7 +37,9 @@ help:
 	@echo "    make dev-logs      follow logs from dev-bg"
 	@echo "    make dev-stop      stop dev-bg"
 	@echo "    make test          run pytest"
+	@echo "    make layout        check every file is in the right place"
 	@echo "    make lint          check for import/syntax errors"
+	@echo "    make smoke         verify a RUNNING deployment is actually usable"
 	@echo "    make clean         remove __pycache__ and .pytest_cache"
 	@echo "    make contracts     regenerate contracts/ (openapi + schemas + examples)"
 	@echo ""
@@ -66,6 +69,46 @@ help:
 	@echo ""
 
 # ------------------------------------------------------------------ dev
+
+# Diagnostic, not a gate — reporting "no GPU here" is a successful run
+# of this tool, so don't fail the build over it. The script still exits
+# non-zero for CI: use `python3 scripts/gpu_check.py` directly there.
+# Fails early if PORT is taken, and says what is holding it. Docker's own
+# error ("failed to bind host port") arrives AFTER it has created the
+# container, leaving a dead container behind whose name then blocks the
+# next attempt — so catching it here saves two confusing steps.
+# The usual culprit is a `make dev-bg` left running from earlier.
+check-port:
+	@python3 -c "import socket,sys; \
+s=socket.socket(); \
+r=s.connect_ex(('127.0.0.1', $(PORT))); \
+s.close(); \
+sys.exit(0) if r != 0 else (print('Port $(PORT) is already in use.'), \
+print(''), \
+print('  Something is already listening there. Most likely a background'), \
+print('  dev server from earlier:'), \
+print(''), \
+print('      make dev-stop            # stop a backgrounded make dev-bg'), \
+print('      docker ps                # or a container still holding it'), \
+print(''), \
+print('  Or run this on a different port:  make $(MAKECMDGOALS) PORT=8002'), \
+print(''), \
+sys.exit(1))"
+
+layout:
+	@python3 scripts/check_layout.py
+
+gpu-check:
+	-@python3 scripts/gpu_check.py
+
+# Runs against a live service, not the source. "Containers started" and
+# "service works" are different claims; this checks the second one.
+smoke:
+	python3 scripts/smoke_test.py --url http://localhost:$(PORT)
+
+# Same, but fails if the service is in mock mode — use before a demo.
+smoke-real:
+	python3 scripts/smoke_test.py --url http://localhost:$(PORT) --require-model
 
 doctor:
 	python3 scripts/setup_env.py --dry-run
@@ -113,7 +156,10 @@ dev-stop:
 	    echo "No .run/dev.pid — nothing tracked as running."; \
 	fi
 
-test:
+# Layout first: a misplaced or missing file produces an ImportError
+# five frames deep that names a symptom, not the cause. This names the
+# cause in one line and costs under a second.
+test: layout
 	python -m pytest -v
 
 lint:
@@ -135,7 +181,7 @@ clean:
 build:
 	docker build -t $(IMAGE) .
 
-run: build
+run: check-port build
 	docker rm -f $(NAME) 2>/dev/null || true
 	docker network inspect $(NETWORK) >/dev/null 2>&1 || docker network create $(NETWORK)
 	docker run -d --name $(NAME) \
@@ -160,7 +206,7 @@ shell:
 
 # ------------------------------------------------------------------ docker (real ollama)
 
-run-ollama: build
+run-ollama: check-port build
 	docker rm -f $(NAME) ollama 2>/dev/null || true
 	docker network inspect $(NETWORK) >/dev/null 2>&1 || docker network create $(NETWORK)
 	docker volume inspect $(VOLUME)  >/dev/null 2>&1 || docker volume create $(VOLUME)
@@ -234,7 +280,7 @@ remote:
 # Ollama with GPU access. Requires the NVIDIA Container Toolkit on the
 # host — without it, --gpus is rejected by the daemon. On WSL2 the
 # driver is installed on the WINDOWS side, not inside the distro.
-run-gpu: build
+run-gpu: check-port build
 	@docker info 2>/dev/null | grep -qi nvidia \
 	    || echo "Warning: NVIDIA runtime not visible to Docker. If this fails, install the NVIDIA Container Toolkit."
 	docker rm -f $(NAME) ollama 2>/dev/null || true

@@ -302,7 +302,8 @@
   <h1>ai-service bench</h1>
   <span class="meta" id="version">connecting…</span>
   <nav class="switch">
-    <a href="/ui" aria-current="page">student</a>
+    <a href="/ui" aria-current="page">bench</a>
+    <a href="/ui/search">search</a>
     <a href="/ui/company">company</a>
   </nav>
   <div class="modelbar">
@@ -370,6 +371,19 @@ const ENDPOINTS = [
         { id: 2, title: "Security Analyst Intern", required_skills: ["Networking", "Linux"] },
         { id: 3, title: "Backend Intern", required_skills: ["Python", "FastAPI"] }
       ]}},
+  { group: "Matching", id: "jobsearch", method: "POST", path: "/ai/jobs/search",
+    about: "Student side: a CV plus a desired job title. Filters offers by title, ranks by skill coverage. No model call.",
+    body: {
+      cv: { education: ["OFPPT: ISTA"], skills: ["Python", "TensorFlow", "Docker"],
+            projects: ["image classifier"], experience: [] },
+      query: "AI engineer",
+      internships: [
+        { id: 1, title: "AI/ML Engineering Intern", required_skills: ["Python", "TensorFlow", "Docker", "PyTorch"] },
+        { id: 2, title: "Backend Engineering Intern", required_skills: ["Python", "FastAPI", "PostgreSQL"] },
+        { id: 3, title: "Security Analyst Intern", required_skills: ["Linux", "Networking", "Nmap"] }
+      ],
+      min_relevance: 0.5
+    }},
   { group: "Matching", id: "rank", method: "POST", path: "/ai/rank/students",
     about: "Company side: one internship, many students, ranked by how much of the job they cover.",
     body: {

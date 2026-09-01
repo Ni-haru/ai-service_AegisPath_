@@ -14,7 +14,7 @@ candidates and a student browsing jobs are two different queries.
 """
 
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -29,13 +29,35 @@ SCHEMA_VERSION = "1.0"
 class IdentifiedStudent(StudentProfile):
     """StudentProfile carries no id — ranking needs one to point back at."""
     id: int
+    # StudentProfile has education/projects but no experience, and
+    # evidence scoring reads it. Optional so existing callers are
+    # unaffected.
+    experience: List[str] = Field(default_factory=list)
 
 
 class StudentRankItem(BaseModel):
     student_id: int
+    # Unchanged meaning: fraction of required skills LISTED. Kept as
+    # `score` so existing callers keep working.
     score: float = Field(ge=0.0, le=1.0)
     matched_skills: List[str]
     missing_skills: List[str]
+
+    # --- richer signals, all deterministic ---
+    # Required skills also evidenced in project/experience text.
+    evidence_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    # Overall substance of the profile, job-independent.
+    depth_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    # Weighted blend; see evidence.py for the weights and why.
+    combined_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    # Claimed in the skills list but absent from any project or role.
+    # The interesting set for a recruiter.
+    claimed_only: List[str] = Field(default_factory=list)
+    demonstrated: List[str] = Field(default_factory=list)
+
+    # Prompt-injection warnings. Flagged, never filtered — the candidate
+    # is still ranked on their real qualifications and a human decides.
+    content_warnings: List[str] = Field(default_factory=list)
     # Filled only for the top `explain_top` candidates, and only when the
     # model call succeeds. None is a normal value, not an error.
     reason: Optional[str] = None
@@ -50,6 +72,9 @@ class RankStudentsRequest(BaseModel):
     # Capped low on purpose: this is the one part of ranking that costs
     # a model call, and a recruiter reads the first few results.
     explain_top: int = Field(default=0, ge=0, le=10)
+    # Which number orders the list. Default "skills" keeps the previous
+    # behaviour for existing callers.
+    rank_by: Literal["skills", "evidence", "combined"] = "skills"
 
     @field_validator("students")
     @classmethod

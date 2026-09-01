@@ -1,0 +1,11 @@
+{
+  "id": 60,
+  "title": "Data Science Intern",
+  "required_skills": [
+    "Python",
+    "Pandas",
+    "Scikit-learn",
+    "SQL",
+    "Machine Learning"
+  ]
+}
