@@ -21,3 +21,19 @@ def real_mode():
     settings.MOCK_MODE = False
     yield
     settings.MOCK_MODE = True
+from app.ratelimit import set_limiter
+
+
+@pytest.fixture(autouse=True)
+def no_rate_limit(monkeypatch):
+    """
+    Rate limiting off for every test except the ones testing it.
+
+    The limiter is process-global, so without this the suite shares one
+    budget: whichever tests run first spend it and everything after gets
+    a 429. That failure looks like a broken endpoint and is not.
+    """
+    monkeypatch.setattr(settings, "RATE_LIMIT_ENABLED", False)
+    set_limiter(None)
+    yield
+    set_limiter(None)

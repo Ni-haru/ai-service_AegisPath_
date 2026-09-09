@@ -1,0 +1,110 @@
+[
+  {
+    "id": "ai_student_gets_ai_role",
+    "student": {
+      "skills": ["Python", "PyTorch", "Docker", "Linux"],
+      "education": ["MSc Artificial Intelligence, USMS"]
+    },
+    "internships": [
+      {"id": 1, "title": "AI Engineering Intern", "required_skills": ["Python", "PyTorch", "Docker"]},
+      {"id": 2, "title": "Frontend Intern", "required_skills": ["React", "TypeScript", "CSS"]},
+      {"id": 3, "title": "Security Analyst Intern", "required_skills": ["Nmap", "Wireshark", "Linux"]}
+    ],
+    "expected_top": 1,
+    "why": "Baseline. Should hold under any scoring change."
+  },
+  {
+    "id": "backend_student_gets_backend_role",
+    "student": {"skills": ["Python", "FastAPI", "PostgreSQL", "Docker"]},
+    "internships": [
+      {"id": 1, "title": "AI Engineering Intern", "required_skills": ["Python", "PyTorch", "TensorFlow"]},
+      {"id": 2, "title": "Backend Intern", "required_skills": ["Python", "FastAPI", "PostgreSQL"]},
+      {"id": 3, "title": "Data Intern", "required_skills": ["SQL", "Pandas", "Tableau"]}
+    ],
+    "expected_top": 2,
+    "why": ""
+  },
+  {
+    "id": "preferred_skills_break_a_tie",
+    "student": {"skills": ["Python", "Docker", "FastAPI"]},
+    "internships": [
+      {"id": 1, "title": "Backend A", "required_skills": ["Python", "Docker"], "preferred_skills": ["Kubernetes", "Go"]},
+      {"id": 2, "title": "Backend B", "required_skills": ["Python", "Docker"], "preferred_skills": ["FastAPI", "PostgreSQL"]}
+    ],
+    "expected_top": 2,
+    "why": "Identical required skills. Only the preferred list separates them — untestable before the data model grew."
+  },
+  {
+    "id": "education_breaks_a_tie",
+    "student": {
+      "skills": ["Python", "Docker"],
+      "education": ["MSc Artificial Intelligence and Cybersecurity, USMS"]
+    },
+    "internships": [
+      {"id": 1, "title": "Role A", "required_skills": ["Python", "Docker"], "education": ["Mechanical Engineering"]},
+      {"id": 2, "title": "Role B", "required_skills": ["Python", "Docker"], "education": ["Cybersecurity", "Computer Science"]}
+    ],
+    "expected_top": 2,
+    "why": "Substring match on the field of study."
+  },
+  {
+    "id": "level_mismatch_demotes_a_perfect_skill_match",
+    "student": {"skills": ["Python", "Docker", "Kubernetes"], "experience_level": "student"},
+    "internships": [
+      {"id": 1, "title": "Senior Platform Engineer", "required_skills": ["Python", "Docker", "Kubernetes"], "experience_level": "senior"},
+      {"id": 2, "title": "DevOps Intern", "required_skills": ["Python", "Docker"], "experience_level": "student"}
+    ],
+    "expected_top": 2,
+    "why": "A student covering every skill of a senior role is still not the better recommendation."
+  },
+  {
+    "id": "location_breaks_a_tie_when_both_sides_stated_one",
+    "student": {"skills": ["Python"], "preferred_locations": ["Rabat"]},
+    "internships": [
+      {"id": 1, "title": "Role A", "required_skills": ["Python"], "location": "Tanger", "remote": false},
+      {"id": 2, "title": "Role B", "required_skills": ["Python"], "location": "Rabat", "remote": false}
+    ],
+    "expected_top": 2,
+    "why": ""
+  },
+  {
+    "id": "sparse_profile_is_not_punished_for_silence",
+    "student": {"skills": ["Python", "FastAPI", "PostgreSQL"]},
+    "internships": [
+      {"id": 1, "title": "Backend Intern", "required_skills": ["Python", "FastAPI", "PostgreSQL"], "languages": ["English"], "education": ["Computer Science"]},
+      {"id": 2, "title": "Data Intern", "required_skills": ["SQL", "Pandas"]}
+    ],
+    "expected_top": 1,
+    "why": "The student left languages and education blank. Those components must drop out, not score zero — otherwise the detailed job ranks below the vague one."
+  },
+  {
+    "id": "no_overlap_still_ranks_deterministically",
+    "student": {"skills": ["Photoshop", "Illustrator"]},
+    "internships": [
+      {"id": 7, "title": "Backend Intern", "required_skills": ["Python"]},
+      {"id": 3, "title": "AI Intern", "required_skills": ["PyTorch"]}
+    ],
+    "expected_top": 3,
+    "why": "All zeros. Ties break on id ascending, so identical requests return identical ordering and paging never drops a row."
+  },
+  {
+    "id": "remote_role_does_not_beat_a_better_skill_match",
+    "student": {"skills": ["Python", "Docker"], "preferred_locations": ["Rabat"]},
+    "internships": [
+      {"id": 1, "title": "Remote Role", "required_skills": ["Java", "Spring"], "remote": true},
+      {"id": 2, "title": "Onsite Role", "required_skills": ["Python", "Docker"], "location": "Casablanca", "remote": false}
+    ],
+    "expected_top": 2,
+    "why": "Location is worth 0.10 and skills 0.50. Convenience must never outrank capability."
+  },
+  {
+    "id": "empty_requirements_never_win",
+    "student": {"skills": ["Python"]},
+    "internships": [
+      {"id": 1, "title": "Vague role", "required_skills": []},
+      {"id": 2, "title": "Python role", "required_skills": ["Python"]}
+    ],
+    "expected_top": 2,
+    "why": "A job listing no requirements scores 0, not 1. Regression guard against a divide-by-zero fix that returns a perfect score."
+  }
+]

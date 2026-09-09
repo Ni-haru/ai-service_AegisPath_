@@ -558,3 +558,9 @@ def test_company_bench_exposes_both_controls_distinctly():
     html = client.get("/ui/company").text
     assert 'id="limit"' in html and 'id="explain"' in html
     assert "Show top" in html and "Write reasons for" in html
+
+def test_configuration_is_clean():
+    import pathlib
+    from app.observability import audit_config
+    problems = audit_config(pathlib.Path(__file__).resolve().parents[1] / "app")
+    assert not problems, "\n".join(problems)

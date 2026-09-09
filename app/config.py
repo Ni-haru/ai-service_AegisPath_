@@ -57,6 +57,7 @@ class Settings:
     # Mock mode returns canned JSON instead of calling Ollama, so a
     # fresh clone runs with zero setup.
     MOCK_MODE: bool = _bool("MOCK_MODE", True)
+    MOCK_DATA_DIR: str = os.getenv("MOCK_DATA_DIR", "")
 
     # ---------- ollama ----------
 
@@ -104,5 +105,22 @@ class Settings:
 
     LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO").upper()
 
+    # ---------- rate limiting ----------
+    #
+    # Ollama serves one request at a time by default, so a caller
+    # looping /ai/cv/analyze does not slow the service down, it stops
+    # it. MODEL_RPM is the one that matters; RPM is ordinary abuse
+    # protection.
+    RATE_LIMIT_ENABLED: bool = _bool("RATE_LIMIT_ENABLED", True)
+    RATE_LIMIT_RPM: int = _int("RATE_LIMIT_RPM", 60)
+    RATE_LIMIT_MODEL_RPM: int = _int("RATE_LIMIT_MODEL_RPM", 10)
+
+    # Only turn this on behind a proxy you control. Trusting
+    # X-Forwarded-For on an internet-facing service hands every client a
+    # free bucket per forged header value — worse than no limiting,
+    # because it looks like it is working.
+    TRUST_PROXY_HEADERS: bool = _bool("TRUST_PROXY_HEADERS", False)
+
+    SLOW_REQUEST_SEC: int = _int("SLOW_REQUEST_SEC", 10)
 
 settings = Settings()

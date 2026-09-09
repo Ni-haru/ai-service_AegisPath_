@@ -45,6 +45,10 @@ EXPECTED_APP_MODULES = {
     "scoring.py":       "score_cv",
     "injection.py":     "scan_cv",
     "evidence.py":      "evidence_breakdown",
+        "ratelimit.py":     "RateLimiter",
+    "entities.py":      "InternshipDetail",
+    "fit.py":           "fit_breakdown",
+    "observability.py": "configure_logging",
 }
 
 

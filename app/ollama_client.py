@@ -73,6 +73,7 @@ MOCK_SKILLS: dict = {
     ]
 }
 
+MOCK_MODERATE = {"categories": [], "reasons": []}
 
 def mock_improve(section: str, content: str) -> dict:
     """Built per-request so 'original' echoes the caller's real input."""

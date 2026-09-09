@@ -145,3 +145,8 @@ def load_internships() -> list[dict]:
             continue
         offers.append({"file": path.name, "offer": valid.model_dump()})
     return offers
+
+from .config import settings
+
+_DIR = pathlib.Path(settings.MOCK_DATA_DIR) if settings.MOCK_DATA_DIR \
+    else pathlib.Path(__file__).parent / "mock_data"

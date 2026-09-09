@@ -1,0 +1,208 @@
+{
+  "_comment": "Ordering cases assert a property of the rubric, not a number. Absolute numbers bake today's weights into the file, so every deliberate tuning change would look like a regression. Bands are used only where the rubric makes an absolute claim.",
+  "ordering": [
+    {
+      "id": "quantified_beats_vague",
+      "why": "Evidence is the signal that separates 'built a chat app' from 'built a chat app handling 500 concurrent users'.",
+      "better": {
+        "skills": [
+          "Python",
+          "Docker"
+        ],
+        "projects": [
+          "Chat server handling 500 concurrent clients over a single poll() loop, benchmarked at 12k messages/second."
+        ],
+        "experience": [],
+        "education": [
+          "MSc Artificial Intelligence, USMS Beni Mellal"
+        ]
+      },
+      "worse": {
+        "skills": [
+          "Python",
+          "Docker"
+        ],
+        "projects": [
+          "Built a chat app."
+        ],
+        "experience": [],
+        "education": [
+          "MSc Artificial Intelligence, USMS Beni Mellal"
+        ]
+      }
+    },
+    {
+      "id": "detail_beats_one_liners",
+      "why": "Project detail is scored as a fraction of entries carrying real content, so three padded lines must not beat one substantial one.",
+      "better": {
+        "skills": [
+          "Python"
+        ],
+        "projects": [
+          "StegoScan: a CNN that detects PVD steganography in images, trained on a custom dataset and evaluated against three classical detectors."
+        ]
+      },
+      "worse": {
+        "skills": [
+          "Python"
+        ],
+        "projects": [
+          "StegoScan",
+          "Portfolio",
+          "Scripts"
+        ]
+      }
+    },
+    {
+      "id": "placeholders_earn_nothing",
+      "why": "Placeholders are filtered before counting, so padding an empty section scores like leaving it empty. One real line must beat three fillers.",
+      "better": {
+        "skills": [
+          "Python",
+          "Docker",
+          "FastAPI"
+        ],
+        "projects": [
+          "Deployed a FastAPI service with Docker Compose behind NGINX, cutting cold-start time from 9s to under 2s."
+        ],
+        "experience": [
+          "Backend intern: built and tested four REST endpoints for an internal tool."
+        ]
+      },
+      "worse": {
+        "skills": [
+          "Python",
+          "Docker",
+          "FastAPI"
+        ],
+        "projects": [
+          "Deployed a FastAPI service with Docker Compose behind NGINX, cutting cold-start time from 9s to under 2s."
+        ],
+        "experience": [
+          "n/a",
+          "-",
+          "tbd"
+        ]
+      }
+    },
+    {
+      "id": "more_sections_beat_fewer",
+      "why": "A CV with education, projects and experience is more complete than one with projects alone.",
+      "better": {
+        "skills": [
+          "Python",
+          "Docker"
+        ],
+        "education": [
+          "MSc Artificial Intelligence, USMS Beni Mellal"
+        ],
+        "projects": [
+          "Built an IRC server in C++98 handling 200 concurrent clients on one poll() loop."
+        ],
+        "experience": [
+          "Backend intern: shipped 4 REST endpoints and raised test coverage from 40% to 85%."
+        ]
+      },
+      "worse": {
+        "skills": [
+          "Python",
+          "Docker"
+        ],
+        "projects": [
+          "Built an IRC server in C++98 handling 200 concurrent clients on one poll() loop."
+        ]
+      }
+    },
+    {
+      "id": "skills_alone_do_not_carry_a_cv",
+      "why": "Listing twenty technologies is free. The skills section is capped low on purpose, so a keyword dump must lose to one real project.",
+      "better": {
+        "skills": [
+          "Python"
+        ],
+        "projects": [
+          "Trained and deployed an image classifier reaching 94% accuracy on a 12k-image dataset, served through a FastAPI endpoint."
+        ],
+        "experience": [
+          "Teaching assistant: ran weekly labs for 30 students."
+        ]
+      },
+      "worse": {
+        "skills": [
+          "Python",
+          "Java",
+          "C",
+          "C++",
+          "Go",
+          "Rust",
+          "PHP",
+          "Ruby",
+          "Swift",
+          "Kotlin",
+          "SQL",
+          "HTML",
+          "CSS",
+          "React",
+          "Vue",
+          "Docker",
+          "Kubernetes",
+          "AWS",
+          "Azure",
+          "GCP"
+        ]
+      }
+    }
+  ],
+  "bands": [
+    {
+      "id": "empty_cv_scores_near_zero",
+      "cv": {},
+      "min": 0,
+      "max": 5,
+      "why": "The rubric says never return 0 unless every section is empty — this is that case."
+    },
+    {
+      "id": "skills_only_cv_stays_low",
+      "cv": {
+        "skills": [
+          "Python",
+          "Docker",
+          "Linux",
+          "Git",
+          "SQL"
+        ]
+      },
+      "min": 1,
+      "max": 30,
+      "why": "Skills are capped at 20 of 100. A CV that is nothing but a keyword list cannot look employer-ready."
+    },
+    {
+      "id": "strong_cv_scores_high",
+      "cv": {
+        "education": [
+          "MSc Artificial Intelligence and Cybersecurity, USMS Beni Mellal, 2024-2026"
+        ],
+        "skills": [
+          "Python",
+          "PyTorch",
+          "FastAPI",
+          "Docker",
+          "PostgreSQL",
+          "Linux",
+          "Git"
+        ],
+        "projects": [
+          "StegoScan: a CNN detecting PVD steganography, 96% accuracy on a 20k-image dataset, beating three classical detectors.",
+          "ft_transcendence AI service: FastAPI microservice serving a self-hosted LLM, 45 endpoints tested, deterministic scoring resistant to prompt injection."
+        ],
+        "experience": [
+          "Cloud security intern: hardened a five-node VPS fleet, reduced exposed services from 14 to 3 and added Prometheus alerting.",
+          "IT support: resolved 120+ tickets across a branch office network."
+        ]
+      },
+      "min": 65,
+      "max": 100,
+      "why": "Every section present, quantified throughout. If this does not clear 65 the rubric is broken. Widen once against your real score_cv if it lands just outside."
+    }
+  ]
+}

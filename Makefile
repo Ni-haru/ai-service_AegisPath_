@@ -6,9 +6,13 @@
 # PHONY tells make these are commands, not files to build.
 # Without it, a file called "test" would silently prevent `make test` from running.
 
-.PHONY: help layout check-port doctor gpu-check smoke smoke-real setup setup-pull install dev dev-bg dev-logs dev-stop test lint clean contracts ui remote \
-        build run run-ollama stop logs shell \
+.PHONY: help layout check-port check-config doctor gpu-check smoke smoke-real \
+        setup setup-pull install dev dev-bg dev-logs dev-stop \
+        test test-fast lint clean contracts ui remote \
+        eval eval-cv eval-rec eval-mod verify \
+        build run run-ollama run-gpu stop logs shell \
         pull-model health ready
+
 
 # ------------------------------------------------------------------ config
 
@@ -30,19 +34,29 @@ help:
 	@echo "    make setup         detect CPU/GPU/Ollama and write .env"
 	@echo "    make setup-pull    same, and pull the chosen model"
 	@echo ""
-	@echo "  Dev"
+		@echo "  Dev"
 	@echo "    make install       install runtime deps (requirements.txt)"
 	@echo "    make dev           run in THIS terminal (blocks — Ctrl+C to stop)"
 	@echo "    make dev-bg        run in the background (frees the terminal)"
 	@echo "    make dev-logs      follow logs from dev-bg"
 	@echo "    make dev-stop      stop dev-bg"
-	@echo "    make test          run pytest"
+	@echo "    make test          layout + config checks, then pytest -v"
+	@echo "    make test-fast     same tests, one line per file"
+	@echo "    make verify        every offline check, in fail-fast order"
 	@echo "    make layout        check every file is in the right place"
+	@echo "    make check-config  check config.py owns all env reading"
 	@echo "    make lint          check for import/syntax errors"
 	@echo "    make smoke         verify a RUNNING deployment is actually usable"
 	@echo "    make clean         remove __pycache__ and .pytest_cache"
 	@echo "    make contracts     regenerate contracts/ (openapi + schemas + examples)"
 	@echo ""
+	@echo "  Evaluation (offline, no model needed)"
+	@echo "    make eval          all suites: cv, recommendation, moderation"
+	@echo "    make eval-cv       CV scoring — ordering properties and bands"
+	@echo "    make eval-rec      recommendation — top-1 accuracy, top-3 recall"
+	@echo "    make eval-mod      moderation — precision, recall, false positives"
+	@echo ""
+
 	@echo "  Docker (mock mode — no Ollama)"
 	@echo "    make build         docker build"
 	@echo "    make run           start container in mock mode on port \$(PORT)"
@@ -160,12 +174,12 @@ dev-stop:
 # five frames deep that names a symptom, not the cause. This names the
 # cause in one line and costs under a second.
 test: layout
-	python -m pytest -v
+	python -m pytest -q
 
 lint:
-	python -m py_compile app/main.py app/models.py app/ollama_client.py \
-	    app/prompts.py app/matching.py app/config.py
-	@echo "No syntax errors."
+	@python -m py_compile app/*.py scripts/*.py
+	@echo "No syntax errors — $$(ls app/*.py | wc -l) modules, $$(ls scripts/*.py | wc -l) scripts."
+
 
 contracts:
 	python scripts/export_contracts.py
@@ -299,3 +313,17 @@ run-gpu: check-port build
 	    -e MOCK_MODE=false -e OLLAMA_HOST=http://ollama:11434 -e OLLAMA_MODEL=$(MODEL) \
 	    --restart unless-stopped $(IMAGE)
 	@echo "Ready → http://localhost:$(PORT)/health/ready"
+
+eval:
+	@python3 scripts/eval.py
+ 
+eval-cv:
+	@python3 scripts/eval.py --suite cv --verbose
+ 
+eval-rec:
+	@python3 scripts/eval.py --suite recommendation --verbose
+ 
+eval-mod:
+	@python3 scripts/eval.py --suite moderation --verbose
+check-config:
+	@python3 scripts/check_config.py

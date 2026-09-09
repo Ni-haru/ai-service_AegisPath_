@@ -46,11 +46,19 @@ from .ollama_client import (
     OllamaError, OllamaUnavailable, OllamaModelNotFound,
     OllamaTimeout, OllamaBadOutput,
 )
-
-logging.basicConfig(
-    level=settings.LOG_LEVEL,
-    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+from .observability import (
+    configure_logging, log_effective_config, request_context_middleware,
 )
+from .ratelimit import client_key, get_limiter
+
+from .moderation import decide, explain as explain_verdict
+from .moderation_models import (
+    ModerateRequest, ModerateResponse,
+    ModerateBatchRequest, ModerateBatchResponse, ModerateBatchResult,
+)
+from .injection import scan_text
+
+configure_logging(settings.LOG_LEVEL)
 logger = logging.getLogger("ai-service")
 
 @asynccontextmanager
@@ -70,6 +78,7 @@ async def lifespan(_: FastAPI):
     ready, reason = await check_model()
     (logger.info if ready else logger.warning)("Readiness: %s", reason)
     yield
+    log_effective_config(settings, logger.info)
 
 
 app = FastAPI(
@@ -520,6 +529,23 @@ async def _call_model(prompt: str, mock_response: dict) -> dict:
         logger.exception("Unexpected Ollama failure")
         raise HTTPException(status_code=502, detail="Upstream model error") from exc
 
+async def _classify(content: str, surface: str) -> tuple:
+    """
+    Ask the model for labels. Any failure returns (no labels, degraded).
+
+    Note this does NOT go through `_call_model`: that helper's whole job
+    is translating Ollama failures into status codes, which is exactly
+    what moderation must not do.
+    """
+    try:
+        data = await generate_json(prompts.moderate_prompt(content, surface),
+                                   MOCK_MODERATE)
+    except OllamaError as exc:
+        logger.warning("Moderation degraded to rules only: %s", exc)
+        return [], [], True
+    if not isinstance(data, dict):
+        return [], [], True
+    return data.get("categories", []), data.get("reasons", []), False
 
 def _validate(model_cls, data: dict):
     """
@@ -553,3 +579,144 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
             },
         )
     return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+
+from fastapi.responses import JSONResponse
+from .ratelimit import client_key, get_limiter
+from .observability import request_context_middleware, configure_logging, log_effective_config
+
+
+@app.middleware("http")
+async def rate_limit(request, call_next):
+    """
+    Two buckets: one for all traffic, a tighter one for model calls.
+
+    Registered before the request-context middleware in source order,
+    which means it runs INSIDE it — so a 429 still gets a request id and
+    a completion log line.
+    """
+    if not settings.RATE_LIMIT_ENABLED or get_limiter().is_exempt(request.url.path):
+        return await call_next(request)
+
+    decision = get_limiter().check(client_key(request), request.url.path)
+    if not decision.allowed:
+        logger.warning("Rate limited: %s on %s (%s bucket)",
+                       client_key(request), request.url.path, decision.bucket)
+        return JSONResponse(
+            status_code=429,
+            headers=decision.headers(),
+            content={"detail": f"Rate limit exceeded on the {decision.bucket} budget. "
+                               f"Retry in {decision.headers()['Retry-After']}s."},
+        )
+
+    response = await call_next(request)
+    response.headers.update(decision.headers())
+    return response
+
+
+# Registered LAST so it runs FIRST — Starlette applies middleware in
+# reverse registration order.
+app.middleware("http")(request_context_middleware)
+
+from .entities import (
+    ComponentScore, RichRecommendationItem, RichRecommendResponse, StudentDetail,
+)
+from .fit import fit_breakdown, explain as explain_fit, weights_in_effect
+
+
+@app.post("/ai/recommend/detailed", response_model=RichRecommendResponse,
+          tags=["recommend"])
+async def recommend_detailed(req: RecommendRequest):
+    """
+    Same question as /ai/recommend, six signals instead of one.
+
+    A separate route rather than a flag on the existing one: a response
+    model declared as the parent class silently drops a subclass's
+    fields on serialisation, which looks like the scorer failing.
+
+    Still no model call. The `reason` is written by fit.explain().
+    """
+    student = StudentDetail(**req.student.model_dump())
+    items = []
+    for job in req.internships:
+        b = fit_breakdown(student, job)
+        items.append(RichRecommendationItem(
+            internship_id=job.id,
+            score=b.score,
+            matched_skills=b.matched_skills,
+            missing_skills=b.missing_skills,
+            matched_preferred=b.matched_preferred,
+            components=[ComponentScore(**c._asdict()) for c in b.components],
+            reason=explain_fit(b),
+        ))
+
+    # Same tie-break as everywhere else: id ascending, so identical
+    # requests return identical ordering and paging never drops a row.
+    items.sort(key=lambda i: (-i.score, i.internship_id))
+
+    effective = {}
+    for job in req.internships[:1]:
+        effective = weights_in_effect(fit_breakdown(student, job))
+
+    return RichRecommendResponse(
+        total_offers=len(req.internships),
+        returned=len(items),
+        weights_in_effect=effective,
+        recommendations=items,
+    )
+
+@app.post("/ai/moderate", response_model=ModerateResponse, tags=["moderation"])
+async def moderate(req: ModerateRequest) -> ModerateResponse:
+    """
+    Classify one piece of user-generated content.
+
+    Unlike every other model-backed endpoint, this one does NOT return
+    503 when Ollama is unavailable. Blocking a company from publishing
+    because a container is down is a worse failure than moderating with
+    rules alone — so it degrades, and says so.
+    """
+    categories, reasons, degraded = await _classify(req.content, req.surface)
+    verdict = decide(req.content, categories, reasons, degraded=degraded)
+    logger.info("Moderation surface=%s — %s", req.surface, explain_verdict(verdict))
+    return ModerateResponse(**verdict._asdict(),
+                            content_warnings=scan_text(req.content))
+
+
+@app.post("/ai/moderate/batch", response_model=ModerateBatchResponse,
+          tags=["moderation"])
+async def moderate_batch(req: ModerateBatchRequest) -> ModerateBatchResponse:
+    """One model call for the whole list, regardless of its length."""
+    payload = json.dumps([{"id": i.id, "content": i.content} for i in req.items])
+    prompt = prompts.moderate_batch_prompt(payload, req.surface)
+    mock = {"results": [{"id": i.id, "categories": [], "reasons": []}
+                        for i in req.items]}
+
+    by_id: dict = {}
+    try:
+        data = await generate_json(prompt, mock)
+        for entry in (data or {}).get("results", []):
+            if isinstance(entry, dict) and isinstance(entry.get("id"), int):
+                by_id[entry["id"]] = entry
+    except OllamaError as exc:
+        # Not a 503: every item falls back to rules, individually marked.
+        logger.warning("Batch moderation degraded to rules only: %s", exc)
+
+    results = []
+    for item in req.items:
+        entry = by_id.get(item.id)
+        verdict = decide(
+            item.content,
+            (entry or {}).get("categories", []),
+            (entry or {}).get("reasons", []),
+            degraded=entry is None,
+        )
+        results.append(ModerateBatchResult(
+            id=item.id, **verdict._asdict(),
+            content_warnings=scan_text(item.content),
+        ))
+
+    return ModerateBatchResponse(
+        total=len(results),
+        blocked=sum(1 for r in results if r.action == "block"),
+        warned=sum(1 for r in results if r.action == "warn"),
+        results=results,
+    )
