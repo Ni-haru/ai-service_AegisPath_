@@ -42,7 +42,7 @@ from .ranking import rank_students
 from .runtime import active_model, set_active_model, is_overridden
 from .ollama_client import (
     generate_json, check_model, check_health, stream_generate, list_models,
-    MOCK_ANALYZE, MOCK_SKILLS, mock_improve,
+    MOCK_ANALYZE, MOCK_SKILLS, mock_improve, MOCK_MODERATE,
     OllamaError, OllamaUnavailable, OllamaModelNotFound,
     OllamaTimeout, OllamaBadOutput,
 )
@@ -680,6 +680,9 @@ async def moderate(req: ModerateRequest) -> ModerateResponse:
     return ModerateResponse(**verdict._asdict(),
                             content_warnings=scan_text(req.content))
 
+@app.get("/ui/moderation", include_in_schema=False)
+async def ui_moderation():
+    return _ui_file("moderation.html", "text/html")
 
 @app.post("/ai/moderate/batch", response_model=ModerateBatchResponse,
           tags=["moderation"])

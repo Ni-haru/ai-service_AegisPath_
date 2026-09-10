@@ -314,16 +314,30 @@ run-gpu: check-port build
 	    --restart unless-stopped $(IMAGE)
 	@echo "Ready → http://localhost:$(PORT)/health/ready"
 
+# ------------------------------------------------------------------ evaluation
+
 eval:
 	@python3 scripts/eval.py
- 
+
 eval-cv:
 	@python3 scripts/eval.py --suite cv --verbose
- 
+
 eval-rec:
 	@python3 scripts/eval.py --suite recommendation --verbose
- 
+
 eval-mod:
 	@python3 scripts/eval.py --suite moderation --verbose
+
+# ------------------------------------------------------------------ config
+
 check-config:
 	@python3 scripts/check_config.py
+
+# ------------------------------------------------------------------ verify
+
+verify: layout check-config lint test eval
+	@echo ""
+	@echo "  All offline checks passed."
+	@echo "  Still worth running before a demo:"
+	@echo "    make run-ollama && make smoke-real"
+	@echo ""

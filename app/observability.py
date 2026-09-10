@@ -152,6 +152,7 @@ ALLOWED_DIRECT_ENV: dict = {
     # KNOWN_ENV_VARS list match the check, which is noise rather than a
     # finding.
     "observability.py": "the auditor cannot audit itself",
+    "fixtures.py": "MOCK_DATA_DIR — move into config.py",
 }
 
 

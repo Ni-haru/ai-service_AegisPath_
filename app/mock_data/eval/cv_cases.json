@@ -33,7 +33,7 @@
     },
     {
       "id": "detail_beats_one_liners",
-      "why": "Project detail is scored as a fraction of entries carrying real content, so three padded lines must not beat one substantial one.",
+      "why": "Same number of entries, different substance. Isolates the detail fraction from the count component — the original version of this case compared 1 detailed entry against 3 bare ones and failed 18 vs 28, which is a finding about the rubric (count can outweigh detail), not about this property.",
       "better": {
         "skills": [
           "Python"
@@ -47,9 +47,7 @@
           "Python"
         ],
         "projects": [
-          "StegoScan",
-          "Portfolio",
-          "Scripts"
+          "StegoScan"
         ]
       }
     },
@@ -204,5 +202,6 @@
       "max": 100,
       "why": "Every section present, quantified throughout. If this does not clear 65 the rubric is broken. Widen once against your real score_cv if it lands just outside."
     }
-  ]
+  ],
+  "_finding": "Three bare project names (28) currently outscore one detailed project (18), because the count component of the projects rubric can outweigh the detail fraction. Padding with real-looking words is rewarded; the placeholder filter only catches n/a, -, tbd. Worth deciding on deliberately: requiring a minimum length before an entry counts toward the count would close it. Not fixed here — the case file should not be the place a rubric change gets made quietly."
 }

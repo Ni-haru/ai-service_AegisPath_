@@ -86,6 +86,11 @@ class Settings:
     MAX_INTERNSHIPS: int = _int("MAX_INTERNSHIPS", 100)       # per /ai/recommend
     MAX_STUDENTS: int = _int("MAX_STUDENTS", 500)             # per /ai/rank/students
 
+    # Moderated text ends up inside a prompt like everything else, so
+    # an unbounded message is an unbounded prompt.
+    MAX_MODERATION_CHARS: int = _int("MAX_MODERATION_CHARS", 5000)
+    MAX_MODERATION_ITEMS: int = _int("MAX_MODERATION_ITEMS", 50)
+
     # ---------- http ----------
 
     CORS_ORIGINS: list[str] = [

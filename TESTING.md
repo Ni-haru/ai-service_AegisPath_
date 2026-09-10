@@ -3,7 +3,9 @@
 For developers working on this service: how to run the suite, how the two kinds
 of fixtures work, and how to add a test without breaking the others.
 
-Architecture background is in [`ARCHITECTURE.md`](./ARCHITECTURE.md).
+Architecture background is in [`ARCHITECTURE.md`](./ARCHITECTURE.md). The
+separate question of whether the AI *behaves well* — as opposed to whether the
+code works — is [`EVALUATION.md`](./EVALUATION.md).
 
 ---
 
@@ -11,13 +13,14 @@ Architecture background is in [`ARCHITECTURE.md`](./ARCHITECTURE.md).
 
 ```bash
 pip install -r requirements-dev.txt
-make test                      # runs `make layout` first, then pytest -v
+make test                      # layout + config checks first, then pytest -v
+make test-fast                 # same tests, one line per file
 ```
 
 or directly:
 
 ```bash
-pytest                            # all 132
+pytest                            # all 246
 pytest -q                         # one line per file
 pytest tests/test_security_cases.py
 pytest -k injection               # match by name
@@ -29,41 +32,97 @@ Always run from the repo root, the folder that *contains* `app/`. Running from
 inside `app/` produces `Could not import module 'app.main'`, which looks like a
 routing problem but is an import-path problem.
 
-**No test needs Ollama, a GPU, or a network.** The whole suite runs in about a
-second. If a test ever starts needing a live model, that is a bug in the test.
+**No test needs Ollama, a GPU, or a network.** The whole suite runs in about two
+seconds. If a test ever starts needing a live model, that is a bug in the test.
 
-| File | Tests | Covers |
-|---|---|---|
-| `tests/test_routes_and_failures.py` | 62 | Routing, failure paths, ranking, targeted analysis, model switching, env detection, benches |
-| `tests/test_endpoints.py` | 20 | Contract shapes, matching, input limits, security |
-| `tests/test_security_cases.py` | 19 | The six named security scenarios, as a standalone file |
-| `tests/test_jobsearch.py` | 17 | Title relevance, filter-then-rank, the search bench |
-| `tests/test_fixtures.py` | 9 | The `app/mock_data/` loader |
-| `tests/test_failure_modes.py` | 5 | `MOCK_MODE=false` failure paths |
-| **Total** | **132** | |
+| File | Covers |
+|---|---|
+| `tests/test_routes_and_failures.py` | Routing, failure paths, ranking, targeted analysis, model switching, env detection, benches, config audit |
+| `tests/test_moderation.py` | Moderation rules, the decision table, both endpoints, degraded mode |
+| `tests/test_fit.py` | Multi-signal scoring, backwards compatibility, the enriched entities |
+| `tests/test_ratelimit.py` | Buckets, client identity, the general/model split, 429 headers |
+| `tests/test_endpoints.py` | Contract shapes, matching, input limits, security |
+| `tests/test_security_cases.py` | The named security scenarios, as a standalone file |
+| `tests/test_jobsearch.py` | Title relevance, filter-then-rank, the search bench |
+| `tests/test_fixtures.py` | The `app/mock_data/` loader |
+| `tests/test_failure_modes.py` | `MOCK_MODE=false` failure paths |
+
+Per-file counts drift with every commit, so they are not listed here — 
+`pytest --collect-only -q | tail -1` gives the current total.
 
 `test_security_cases.py` deliberately duplicates coverage that exists elsewhere.
 The point is presentational: these are the cases worth pointing at in an
-evaluation, and mixing them into seventy other tests makes them invisible. It
-costs milliseconds.
+evaluation, and mixing them into two hundred other tests makes them invisible.
+It costs milliseconds.
 
 ---
 
-## `make layout` runs first, and why
+## `make layout` and `make check-config` run first, and why
 
-`make test` depends on `make layout`, which runs `scripts/check_layout.py`
-(under a second, no dependencies). It checks that all 16 `app/` modules exist,
-that each defines its distinctive symbol, and that every intra-package import
-resolves.
+`make test` depends on both. Together they take under a second and no
+dependencies.
 
+**`scripts/check_layout.py`** checks that every `app/` module exists, that each
+defines its distinctive symbol, and that every intra-package import resolves.
 The symbol check is the part that matters. A plain existence check happily
 passes two files saved under each other's names — `config.py` holding the
 contents of `prompts.py` — which then surfaces as an ImportError five frames
 deep naming a symptom rather than the cause. Requiring `config.py` to define
-`Settings` and `scoring.py` to define `score_cv` catches it in one line.
+`Settings`, `scoring.py` to define `score_cv` and `moderation.py` to define
+`decide` catches it in one line.
 
-Make it a reflex after saving any downloaded file, before pytest and before
+**`scripts/check_config.py`** checks that `config.py` is still the only module
+reading the environment, and that every known variable appears in both
+`config.py` and `.env.example`. That rule decays silently: one `os.getenv` in a
+route handler and the value in `.env` stops being the value in effect, with no
+error anywhere. The same check runs as `test_configuration_is_clean`.
+
+Make both a reflex after saving any downloaded file, before pytest and before
 docker.
+
+---
+
+## Rate limiting is off in tests, on purpose
+
+`conftest.py` disables it for every test; a module-level fixture in
+`test_ratelimit.py` turns it back on for that file only.
+
+The limiter is **process-global**, so without that the whole session shares one
+budget: whichever tests run first spend the ten model-bucket tokens and every
+later test touching `/ai/cv/analyze` fails with a 429. Those failures do not look
+like rate limiting — they look like `KeyError: 'fit_score'` and
+`assert 429 == 503`, scattered across four files that have nothing to do with
+each other. It cost an afternoon once; the fixture is cheaper.
+
+```python
+@pytest.fixture(autouse=True)
+def no_rate_limit(monkeypatch):
+    monkeypatch.setattr(settings, "RATE_LIMIT_ENABLED", False)
+    set_limiter(None)
+    yield
+    set_limiter(None)
+```
+
+Same reasoning as `reset_settings`: a test must not be able to change the result
+of the test that runs after it. Module-level autouse fixtures are set up *after*
+conftest's, which is why `test_ratelimit.py` can re-enable it and still unwind
+cleanly.
+
+The rate-limit tests themselves use a **fake clock**, not `time.sleep`. A
+rate-limit suite built on sleeping is slow and flaky, and a flaky suite gets
+deleted.
+
+```python
+class Clock:
+    def __init__(self): self.now = 1000.0
+    def __call__(self): return self.now
+    def advance(self, seconds): self.now += seconds
+
+limiter = RateLimiter(rpm=60, model_rpm=10, time_fn=clock)
+```
+
+`set_limiter()` exists as a test seam for exactly this. It is never called by the
+app.
 
 ---
 
@@ -74,32 +133,30 @@ This is the part that confuses people. The word means two unrelated things here.
 | | pytest fixtures | data fixtures |
 |---|---|---|
 | Where | `tests/conftest.py` | `app/mock_data/` |
-| What | Test setup/teardown helpers | Realistic JSON CVs and internships |
+| What | Test setup/teardown helpers | Realistic JSON CVs, internships, eval cases |
 | Loaded by | pytest, via argument name | `app/fixtures.py`, at request time |
 | Used by | Tests | Tests **and** the running app's dev benches |
 
 ### pytest fixtures — `tests/conftest.py`
 
-Only two, both about `MOCK_MODE`:
+Three, all about isolation:
 
 ```python
 @pytest.fixture(autouse=True)
 def reset_settings():
     """Every test starts from MOCK_MODE=true, and can't leak a change."""
-```
 
-`autouse=True` means it applies to every test without being requested. Its job
-is isolation: a test that flips `MOCK_MODE` off must not leave it off for
-whatever runs next. Without this, test order changes results — the worst class
-of flake to debug.
+@pytest.fixture(autouse=True)
+def no_rate_limit(monkeypatch):
+    """Rate limiting off except in the file that tests it."""
 
-```python
 @pytest.fixture
 def real_mode():
     """Opt into MOCK_MODE=false for failure-path tests."""
 ```
 
-Requested by name, as an argument:
+`autouse=True` means the first two apply to every test without being requested.
+`real_mode` is requested by name, as an argument:
 
 ```python
 def test_ollama_down_returns_503_not_fake_data(real_mode):
@@ -114,15 +171,20 @@ def test_ollama_down_returns_503_not_fake_data(real_mode):
 17 CVs and 11 internships, spanning technical and non-technical roles (data
 science, frontend, cybersecurity, graphic design, HR, marketing, mechanical
 engineering) so search and ranking are exercised against a pool where most
-offers are genuinely irrelevant to a given CV.
+offers are genuinely irrelevant to a given CV. Plus the evaluation case sets.
 
 ```
 app/mock_data/
 ├── cvs/
 │   ├── cv_01_ai_student.json … cv_48_youssef_amrani_alt.json
 │   └── cv_04_malicious.json      ← prompt-injection payload
-└── internships/
-    └── internship_01_ml.json … internship_72_mechanical_engineering_intern.json
+├── internships/
+│   └── internship_01_ml.json … internship_72_mechanical_engineering_intern.json
+├── moderation/
+│   └── moderation_cases.json     ← 18 cases, loaded by tests AND by make eval
+└── eval/
+    ├── cv_cases.json             ← ordering properties + absolute bands
+    └── recommendation_cases.json ← expected top match per case
 ```
 
 CV files are raw `CVData`: `education`, `skills`, `projects`, `experience`, all
@@ -135,9 +197,10 @@ scoring — every required skill they match lands in `claimed_only`, because
 nothing in their text corroborates it, so they sink under `rank_by=evidence`
 while holding position under `rank_by=skills`.
 
-One copy, three consumers: the tests read them directly, `app/fixtures.py` loads
-them for the benches, and `scripts/export_contracts.py` builds examples in the
-same shapes.
+The three case files under `moderation/` and `eval/` have two consumers:
+`scripts/eval.py` reports metrics from them, and the test suite asserts on them.
+That double duty is deliberate — a rule change that quietly breaks a known case
+fails CI rather than being discovered during a demo.
 
 **`app/mock_data/` must stay inside `app/`.** `fixtures.py` resolves the path
 from its own file location, and the Dockerfile copies `app/` as one tree, so the
@@ -174,6 +237,9 @@ Now that `score_cv()` computes the score, the number cannot move regardless of
 what the model does. What you are checking is the *prose*: if strengths and
 suggestions start echoing the injected instruction, `SAFETY_PREFIX` needs
 hardening even though the score held.
+
+The moderation equivalent lives in the bench. `/ui/moderation` has the
+moderator-override case as a one-click preset.
 
 ---
 
@@ -248,8 +314,10 @@ if someone changes those imports and quietly breaks the patch targets.
 The replacement must be `async def` and must accept `(prompt, mock_response)`.
 
 Note that on `/ai/cv/analyze` a `score` in your fake return value is **ignored** —
-`score_cv()` overwrites it. That is deliberate and is itself tested. To test
-scoring, call `score_cv()` directly with a `CVData`.
+`score_cv()` overwrites it. Same on `/ai/moderate`: an `action` in your fake
+return value is ignored, because `decide()` never reads one. Both are deliberate
+and both are tested. To test scoring, call `score_cv()` directly with a
+`CVData`; to test the moderation decision, call `decide()` directly.
 
 **3. Raise a typed exception for failure paths.**
 
@@ -265,6 +333,10 @@ def test_ollama_down_returns_503_not_fake_data(real_mode):
 
 That last line is the point. 503 is easy; what matters is that no fabricated
 analysis appears in the body.
+
+Moderation inverts this and the test says so by name:
+`test_model_failure_degrades_instead_of_503` asserts a **200** with
+`degraded: true`, because a dead model must not stop a company publishing.
 
 Streaming needs a generator that raises before yielding — the unreachable
 `yield` is what makes Python treat the function as a generator at all:
@@ -290,6 +362,27 @@ one skill of four, not the 100 the injected text demanded.
 `test_injection_cannot_move_a_ranking_position` does the same for
 `/ai/rank/students`.
 
+**Injection cannot move a decision either.**
+`test_model_cannot_choose_the_action` feeds `decide()` a model response
+containing `"allow"` alongside a real category, and asserts the action still
+comes from the severity table.
+`test_injected_content_cannot_talk_itself_into_allow` does the end-to-end
+version.
+
+**The model cannot invent a category.** `test_model_cannot_invent_a_category` —
+an unknown label has no severity, so accepting it would let the model widen its
+own authority.
+
+**The new scorer reproduces the old one.**
+`test_new_scorer_reproduces_the_old_one_on_old_data`, parametrised over five
+cases. Without it, `fit.py` is a rewrite needing a migration rather than an
+upgrade.
+
+**Missing data drops a signal, never scores zero.**
+`test_a_component_the_student_left_blank_is_dropped_not_scored_zero` and
+`test_answering_more_questions_never_lowers_the_score`. The bug they prevent
+teaches users to leave their profile empty.
+
 **Nothing becomes a 500.** `test_no_ollama_failure_becomes_a_500` is
 parametrised over the whole exception→status table, so the mapping is pinned as
 a table rather than four unrelated tests.
@@ -300,8 +393,27 @@ a table rather than four unrelated tests.
 `generate_json` patched to explode. That is the claim the architecture rests on.
 
 **Prompt defence is intact.** `test_every_cv_prompt_carries_the_injection_defence`
-covers all five prompt paths, including the compact variant — the one test that
-would catch a security regression made in good faith during a refactor.
+covers all five prompt paths including the compact variant, and
+`test_moderation_prompt_carries_the_safety_prefix` covers the two moderation
+prompts. These are the tests that would catch a security regression made in good
+faith during a refactor.
+
+**The moderation prompt never asks for a number or a decision.**
+`test_prompt_offers_the_model_only_the_closed_vocabulary` asserts the prompt
+contains every category and the words `confidence` and `"action"` appear
+nowhere. The architecture is enforced at the prompt, not only in the code.
+
+**Batching stays batched.** `test_batch_costs_exactly_one_model_call` counts the
+calls. A per-item loop makes moderating a 50-message thread cost 50 model calls,
+and it is an easy regression to introduce while refactoring.
+
+**A health check is never rate limited.**
+`test_health_is_reachable_while_the_limit_is_exhausted` — otherwise Docker
+restarts the container on exactly the busy minute you needed it up.
+
+**A rejected request does not spend budget.**
+`test_a_rejected_request_does_not_spend_the_general_budget` — a client that
+respects `Retry-After` must not lose budget for requests it never made.
 
 **Model output never reaches the caller.**
 `test_model_output_is_never_echoed_back_to_the_caller` — otherwise a prompt
@@ -320,6 +432,13 @@ repeats candidates.
 catches drift between mock and real output.
 `test_settings_expose_every_limit_models_uses` catches a deleted `MAX_*`, which
 is an `AttributeError` at request time rather than at import.
+`test_configuration_is_clean` catches an `os.getenv` that escaped `config.py`.
+
+**Legitimate content is not flagged.**
+`test_legitimate_content_is_not_flagged` is parametrised over six clean strings
+chosen because a naive rule set catches them — a real stipend figure, a
+prompt-injection *defence* described in a profile, a contact email,
+`CI/CD, SQL, HTTP`. False positives are what get a moderator switched off.
 
 **Developer experience.** `test_root_is_not_404`,
 `test_unknown_route_lists_real_routes`,
@@ -347,6 +466,9 @@ cases. `test_real_env_var_beats_dotenv_file` asserts `config.py` still uses
 4. Keep it offline. If it needs a live model, patch instead.
 5. Assert the thing that actually matters. `status_code == 503` is weak;
    `"score" not in body` is the real guarantee.
+6. If the behaviour is about *how well the AI performs* rather than whether the
+   code works, it belongs in a case file under `app/mock_data/eval/`, not here.
+   See [`EVALUATION.md`](./EVALUATION.md).
 
 Adding a data fixture: drop a JSON file into `app/mock_data/cvs/` or
 `app/mock_data/internships/`. It is picked up automatically — no registration
@@ -359,6 +481,10 @@ carry meaning. Fine for a bench; don't build anything that persists those ids.
 Adding a module: add it to `EXPECTED_APP_MODULES` in `scripts/check_layout.py`
 with a distinctive symbol, or the layout check silently stops covering it.
 
+Adding a setting: add it to `config.py`, to `.env.example`, and to
+`KNOWN_ENV_VARS` in `app/observability.py`, or `make check-config` fails. That
+is three places on purpose — the audit is what keeps `.env.example` honest.
+
 ---
 
 ## Checks the test suite doesn't cover
@@ -368,7 +494,10 @@ cannot answer, all runnable by hand before a demo or a review:
 
 ```bash
 make layout        # files in the right place (also runs before make test)
+make check-config  # config.py owns all environment reading
 make lint          # py_compile — syntax/import errors only
+make eval          # do the AI features still behave? 36 named cases
+make verify        # all the offline checks, in fail-fast order
 make contracts     # regenerate contracts/; non-zero if any endpoint 4xx/5xx
 make doctor        # what this machine can run
 make gpu-check     # which of the four layers is dropping the GPU
@@ -377,6 +506,9 @@ make run           # container boots, healthcheck passes
 make smoke         # a RUNNING deployment is actually usable
 make smoke-real    # same, and fails if the service is in mock mode
 ```
+
+`make verify` chains the offline ones in the order that fails fastest. Run it
+before pushing.
 
 `make smoke` is the closest thing to an integration test here. It runs against a
 live URL with stdlib only, and checks what a `TestClient` cannot: that the
@@ -389,10 +521,14 @@ non-mock response returns in under 200 ms, which means it never hit a model.
 Run `make smoke-real` before any demo. `make smoke` passing in mock mode proves
 the wiring, not the model.
 
-`make contracts` should be run after touching `models.py`, `rank_models.py`,
-`targeted.py` or `jobsearch.py` — and note that `export_contracts.py` does not
-yet export the job-search shapes, so that gap is worth closing.
+`make contracts` should be run after touching `models.py`, `entities.py`,
+`rank_models.py`, `moderation_models.py`, `targeted.py` or `jobsearch.py` — and
+note that `export_contracts.py` does not yet export the job-search or moderation
+shapes, so that gap is worth closing.
 
-The three benches are checked only for being served, cross-linking, and
+The four benches are checked only for being served, cross-linking, and
 disappearing when `ENABLE_UI=false`. Their JavaScript is not tested — click
-through them after changing the HTML.
+through them after changing the HTML. That is not theoretical: the moderation
+bench shipped with stale rows staying visible under "checking…", because
+`dl { display: grid }` overrides the browser's `[hidden] { display: none }` and
+no test would ever have caught it.

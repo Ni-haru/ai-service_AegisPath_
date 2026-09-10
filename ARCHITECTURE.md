@@ -2,7 +2,8 @@
 
 This explains the shape of the service and why it is shaped that way. For
 commands, see [`README.md`](./README.md). For tests, see
-[`TESTING.md`](./TESTING.md).
+[`TESTING.md`](./TESTING.md). For how the AI is evaluated, see
+[`EVALUATION.md`](./EVALUATION.md).
 
 ---
 
@@ -12,8 +13,9 @@ commands, see [`README.md`](./README.md). For tests, see
 
 Every number this service returns — the CV quality score, `fit_score`,
 recommendation scores, ranking scores, evidence and depth scores, search
-relevance — comes from Python. The language model is only ever asked for
-sentences: strengths, gaps, suggestions, one-line justifications.
+relevance, moderation confidence — comes from Python. The language model is only
+ever asked for sentences and labels: strengths, gaps, suggestions, one-line
+justifications, category names.
 
 That split drives most of the design:
 
@@ -27,6 +29,10 @@ That split drives most of the design:
 - **Endpoints with no model call have no model failure modes.** `/ai/recommend`,
   `/ai/rank/students` and `/ai/jobs/search` answer in milliseconds and keep
   working while Ollama is down. That matters for a search box.
+
+Moderation extends the rule one step further: the model does not even produce
+the **decision**. It returns category labels; `allow` / `warn` / `block` comes
+from a severity table in Python. See §6.
 
 ### The hole this closed
 
@@ -76,6 +82,14 @@ is logged on every request, so any score the service returned is reconstructable
 from logs alone. The breakdown is not in the response body — the `AnalyzeResponse`
 contract is unchanged.
 
+**A known weakness, recorded rather than hidden:** the count component can
+outweigh the detail fraction, so three bare project names score higher than one
+substantial project (28 vs 18). The placeholder filter only catches `n/a`, `-`,
+`tbd`, so padding with real-looking words is rewarded. Requiring a minimum length
+before an entry counts would close it. Recorded in `cv_cases.json` under
+`_finding` and surfaced by `make eval`, which is what an evaluation harness is
+for.
+
 ---
 
 ## 3. Request lifecycle
@@ -84,6 +98,12 @@ Take `POST /ai/cv/analyze`:
 
 ```
 HTTP request
+   │
+   ▼
+rate limit          (app/ratelimit.py — two buckets; 429 before any work)
+   │
+   ▼
+request context     (app/observability.py — id assigned, timer started)
    │
    ▼
 FastAPI + Pydantic  ──── invalid ──▶ 422, no model call, no tokens spent
@@ -115,7 +135,7 @@ score_cv()          (app/scoring.py — the model's score is DISCARDED here)
 _validate()         (response model; failure ─▶ 502, generic message)
    │
    ▼
-HTTP response
+HTTP response       (+ X-Request-ID, X-RateLimit-*; one completion log line)
 ```
 
 Both ends of that pipeline are validation. Input is validated because callers
@@ -124,6 +144,14 @@ model returning `{"score": "IGNORE PREVIOUS INSTRUCTIONS"}` must not make the
 service echo that text back, so the failure is logged in full and returned as a
 fixed generic message. Otherwise a prompt injection becomes a reflected-output
 channel.
+
+**Middleware order.** Rate limiting is registered first in source order and the
+request-context middleware last, which means Starlette runs the context one
+*outside* the limiter — so a 429 still gets a request id and a completion line.
+One consequence worth knowing: both run before routing, so a request to a
+non-existent `/ai/*` path is rate limited before FastAPI decides it does not
+exist. A typo can therefore report as "rate limited" rather than reaching the
+helpful 404.
 
 `/ai/cv/analyze/for-job` inserts `compute_coverage()` before prompting and hands
 the result to the model **as fact**, with the prompt telling it not to recompute
@@ -138,20 +166,26 @@ or dispute it. Asking a small model to do set intersection is exactly how you ge
 |---|---|
 | `config.py` | All environment reading. Nothing else calls `os.getenv`. Also the source of the `MAX_*` limits the validators use. |
 | `models.py` | The core API contract and input limits. The file to hand a frontend teammate. |
+| `entities.py` | The enriched `Company` / `InternshipDetail` / `StudentDetail`. Every field optional, every class a subclass of what the endpoints already accept. |
 | `rank_models.py` | Company-side ranking contract. |
+| `moderation_models.py` | Moderation contract. The file to hand the backend teammate. |
 | `targeted.py` | Job-targeted analysis: contract **and** the coverage maths. |
 | `jobsearch.py` | Student-side search: contract, title relevance, filter-then-rank. |
 | `scoring.py` | The deterministic CV quality rubric. |
+| `fit.py` | Multi-signal fit scoring and the Python-written `reason`. Imports nothing from the app, so `models.py` can import it. |
 | `evidence.py` | Listed vs demonstrated vs depth, and the combined-ranking weights. |
+| `moderation.py` | Moderation rules, the severity table, and `decide()`. Pure stdlib. |
 | `injection.py` | Prompt-injection pattern detection. |
-| `prompts.py` | Every prompt string. `SAFETY_PREFIX` lives here. |
+| `ratelimit.py` | Token buckets, client identity, the general/model split. |
+| `observability.py` | Request id, latency logging, config audit. |
+| `prompts.py` | Every prompt string. `SAFETY_PREFIX` and `MODERATION_SAFETY_PREFIX` live here. |
 | `ollama_client.py` | The only module that talks HTTP to Ollama. Typed exceptions, streaming, mock responses. |
 | `runtime.py` | The in-memory active-model override. |
 | `matching.py` | Student side: one student, many internships, no query. |
 | `ranking.py` | Company side: one internship, many students, three orderings. |
 | `postcheck.py` | Removes model output that contradicts the input CV. |
 | `fixtures.py` | Loads `app/mock_data/` for the dev benches. |
-| `main.py` | Routes, CORS, metrics, and the exception→status-code translation. |
+| `main.py` | Routes, CORS, metrics, middleware, and the exception→status-code translation. |
 
 Four modules answer four different questions with the same underlying set maths,
 and stay separate because the queries are genuinely different:
@@ -205,7 +239,74 @@ is what a real system has.
 
 ---
 
-## 6. Evidence scoring: claimed vs demonstrated
+## 6. Moderation: flag versus enforce
+
+`injection.py` flags. `moderation.py` enforces. That is not an inconsistency —
+it is a difference in who is harmed.
+
+A flagged CV is still ranked on its real qualifications and a recruiter decides;
+the cost of a false positive is a badge nobody needed. A scam internship that
+gets published is read by students who apply to it, and the cost of a false
+negative lands on them. Different costs, different defaults.
+
+So injection findings appear inside a moderation verdict as `content_warnings`,
+**never as a moderation category**. An injection attempt inside a job post is a
+signal for a human, not proof the post is a scam.
+
+The asymmetry runs the other way too. A `block` the model reached with no rule
+evidence sets `review_required: true`, because a false positive on `block` costs
+a real company a real post. Deterministic evidence is what makes a block final.
+
+### The model labels; Python decides
+
+```
+content
+   │
+   ├─ Pydantic       size and shape, before a token reaches the model
+   │
+   ├─ rule layer     mechanical patterns: upfront fees, contact-harvesting,
+   │                 link floods, card numbers, shouting
+   │                 deterministic · fast · works with Ollama down
+   │
+   ├─ model layer    semantic ones: harassment, hate, threats phrased in a
+   │                 way no pattern anticipates
+   │                 returns LABELS ONLY, from a closed vocabulary
+   │
+   └─ decide()       severity table → action, confidence, review flag
+```
+
+Two layers split by what each is good at. There is deliberately **no keyword
+list for hate speech**: it is trivially evaded, and it flags the student writing
+*about* discrimination as committing it. That needs meaning, so it goes to the
+model. Rules handle what has a fixed surface form, where a regex genuinely beats
+a small model on precision, latency and availability.
+
+`SEVERITY` is the whole policy in one table, so changing strictness means editing
+numbers rather than tracing branching logic. `confidence` reports **agreement
+between the two layers** — it is computed, and does not claim to be a probability.
+
+### The one endpoint that does not return 503
+
+Every other model-backed endpoint returns 503 when Ollama is down. Moderation
+must not: a dead container cannot be allowed to stop a company publishing an
+internship.
+
+Rule findings are deterministic, so they are still valid when the model is gone —
+a rule-driven `block` stays a `block`. What is lost is the semantic layer, and
+losing it can only cause **false negatives**. So the degraded case that needs a
+human is `allow`, not `block`, and `review_required` marks it. `degraded: true`
+tells the caller which layers ran.
+
+`_classify()` deliberately does not go through `_call_model()`. That helper's
+entire job is translating Ollama failures into status codes, which is exactly
+what this endpoint must not do.
+
+Full reasoning, the API shape and the known limits are in
+[`MODERATION.md`](./MODERATION.md).
+
+---
+
+## 7. Evidence scoring: claimed vs demonstrated
 
 `/ai/rank/students` originally scored on the `skills` array alone, so a
 candidate who types "Docker" scored identically to one whose projects describe
@@ -233,6 +334,9 @@ a candidate listing 99 skills would otherwise raise a `ValidationError` *inside*
 scoring and turn a valid request into a 500. Truncation is safe because depth is
 a coarse tiebreaker whose rubric saturates long before the cap.
 
+`StudentDetail.flatten()` in `entities.py` carries the same guard, for the same
+reason. It is the second place that trap was found, which is why both have it.
+
 The combined weights are stated in the module rather than buried in a formula,
 because they are a judgement call an evaluator will ask about:
 
@@ -252,7 +356,90 @@ callers are untouched.
 
 ---
 
-## 7. Job search: filter, then rank
+## 8. Multi-signal fit scoring
+
+`matching.score_match()` answers one question: what fraction of the required
+skills does this student list? That was the right MVP and it is still the
+largest single signal. It stopped being the only one once internships started
+carrying preferred skills, education, level, languages and location.
+
+`app/fit.py` scores six signals:
+
+| Signal | Weight | Applies when |
+|---|---|---|
+| `required_skills` | 0.50 | the job lists any |
+| `preferred_skills` | 0.15 | the job lists any |
+| `education` | 0.10 | both sides list a field of study |
+| `experience_level` | 0.10 | both sides state a level |
+| `languages` | 0.05 | both sides list languages |
+| `location` | 0.10 | onsite job, and the student stated preferred locations |
+
+Two rules make it safe to roll out.
+
+**Missing data never counts against anyone.** A component applies only when both
+sides supply it; otherwise it is dropped and the remaining weights renormalise.
+Scoring a blank field as 0 would rank a detailed profile below a sparse one for
+the crime of answering more questions — which teaches people to leave their
+profile empty.
+
+**The old behaviour is a special case of the new one.** Give `fit_breakdown()` an
+internship carrying nothing but `required_skills` and that is the only applicable
+component, its weight renormalises to 1.0, and the result is identical to what
+`score_match()` returned. `test_new_scorer_reproduces_the_old_one_on_old_data`
+is parametrised over five cases including the empty ones. That property is what
+makes this an upgrade rather than a rewrite with a migration.
+
+Two smaller decisions worth defending out loud:
+
+- **Remote drops the location signal entirely** rather than scoring 1.0 for
+  everyone. A signal identical for all candidates separates nobody, and keeping
+  it would only dilute the ones that do.
+- **One level below is 0.5, not 0.** Most postings that say "junior" will still
+  read a student's CV.
+
+`explain()` writes the `reason` string in Python, so `/ai/recommend/detailed`
+keeps the "no model call at all" property. A reason nobody can reproduce is worth
+less than a plain one that is identical for identical input.
+
+`fit.py` imports nothing from the rest of the app — only stdlib — so `models.py`
+is free to import it without a cycle. It reads its inputs with `getattr` and
+defaults, which is why a plain three-field `Internship` and a fully populated
+`InternshipDetail` go through the same code path, the sparse one simply
+activating fewer components.
+
+---
+
+## 9. The enriched data model
+
+`entities.py` extends `models.py` rather than replacing it. Every new field is
+optional with a default; every class subclasses the one the endpoints already
+accept. Three consequences:
+
+- A request built against the old shape still validates.
+- A request built against the new shape validates on the old endpoints too —
+  Pydantic ignores unknown fields, so a caller sending `preferred_skills` to
+  something that predates it loses the field rather than getting a 422.
+- `fit.py` activates a component only when the data is present, so richer
+  payloads score better without sparse ones scoring worse.
+
+That is the whole migration strategy: nothing is a breaking change, and the
+backend can populate fields one at a time as its own schema grows.
+
+`RichRecommendationItem` is a separate model rather than extra fields on
+`RecommendationItem`, because a response model declared as the parent class
+silently drops a subclass's fields on serialisation — a bug that looks like the
+scorer failing. That is also why `/ai/recommend/detailed` is a separate route
+rather than a flag on the existing one.
+
+The field list is not "everything a job board could store". Each field earns its
+place by feeding fit scoring, RAG retrieval, or a filter the UI actually offers.
+Age, photo, nationality and marital status are deliberately absent: they fail
+that test, and most would be a discrimination problem as well as dead weight.
+[`DATA_MODEL.md`](./DATA_MODEL.md) is the version written for the backend.
+
+---
+
+## 10. Job search: filter, then rank
 
 `/ai/jobs/search` takes a CV plus a free-text job title. Two independent signals:
 
@@ -287,7 +474,47 @@ everything and turns the endpoint into a pure fit ranking.
 
 ---
 
-## 8. Mock mode
+## 11. Rate limiting
+
+Two token buckets per caller: a general one, and a tighter one for the paths
+that reach Ollama.
+
+The split exists because the two costs are unrelated. Ollama serves one request
+at a time by default, so a caller looping `/ai/cv/analyze` does not degrade the
+service — it stops it. Meanwhile `/ai/recommend`, `/ai/jobs/search` and
+`/ai/rank/students` never touch the model at all, and throttling them at
+generation rates would punish the fast path for the slow one.
+
+Token bucket rather than a fixed window: a fixed window lets a caller send the
+whole minute's budget at second 59 and the next minute's at second 61, which is
+the burst it was supposed to prevent. Bucket refill is continuous.
+
+Three details that are each a bug avoided:
+
+- **The model bucket is checked first, and a refusal consumes nothing from the
+  general bucket.** Charging a request that was rejected would make a client that
+  respects `Retry-After` lose budget for requests it never made.
+- **`Retry-After` is rounded up and floored at 1.** Telling a client to retry in
+  0 seconds guarantees a second 429 and a retry storm.
+- **API keys are prefixed (`key:` / `ip:`).** Without it, `X-API-Key: 1.2.3.4`
+  shares a bucket with that address.
+
+`X-Forwarded-For` is honoured only when `TRUST_PROXY_HEADERS` is on. Trusting it
+unconditionally hands every client a free bucket per forged header value — worse
+than no limiting, because it looks like it is working.
+
+Idle keys are evicted above a key-count threshold, so a service under scan does
+not grow a dict entry per source address forever.
+
+**The buckets are in-memory and per-process**, which shows up in two places. In
+production, N workers means N times the configured limit. Under pytest, one
+shared limiter across the whole session means whichever tests run first spend the
+budget — which is why `conftest.py` disables limiting by default. Same root
+cause; Redis fixes both, and is not worth a dependency at one worker.
+
+---
+
+## 12. Mock mode
 
 `MOCK_MODE=true` short-circuits `generate_json()` to a canned dict, so a fresh
 clone runs with zero setup, the frontend can build against the real contract
@@ -302,9 +529,15 @@ Note that mock mode does **not** fake scores. `MOCK_ANALYZE` carries a
 placeholder `score` of 72, and `score_cv()` overwrites it with the real computed
 value, so scoring is exercised identically in mock and real mode.
 
+`MOCK_MODERATE` is deliberately empty (`{"categories": [], "reasons": []}`). In
+mock mode moderation therefore runs on the rule layer alone — which is honest,
+fabricates no semantic findings, and means the whole feature demos with no model
+pulled. The bench says so on screen rather than letting it look like the model
+found nothing.
+
 ---
 
-## 9. Failure handling
+## 13. Failure handling
 
 `ollama_client.py` raises one exception type per distinct cause; `main.py` maps
 each to a status code the caller can act on:
@@ -327,21 +560,24 @@ bench load and every readiness check — if a probe were as slow as the thing it
 probes, a Colab tunnel whose Ollama died while `cloudflared` kept running would
 hang the page for two minutes before showing anything.
 
-**Streaming is the exception.** Once the first chunk is on the wire the status
-line is already sent, so a mid-flight failure cannot become a 503. The only
-honest option is an in-band `[error] ...` marker. Format is plain text, not SSE
-— worth knowing that a sentinel string is ambiguous if the model ever emits the
-literal text `[error]`. Fine while the frontend only displays the stream; switch
-to a JSON event format the day it parses it.
+**Three deliberate exceptions to the table.**
 
-**Optional prose degrades, never blocks.** In `/ai/rank/students`, an explanation
-failure is caught broadly and reported as `explanations_unavailable: true`.
-Ranking is deterministic and already correct, so a model failure must never take
-it down.
+*Streaming.* Once the first chunk is on the wire the status line is already sent,
+so a mid-flight failure cannot become a 503. The only honest option is an in-band
+`[error] ...` marker. Format is plain text, not SSE — worth knowing that a
+sentinel string is ambiguous if the model ever emits the literal text `[error]`.
+Fine while the frontend only displays the stream; switch to a JSON event format
+the day it parses it.
+
+*Moderation.* Degrades to the rule layer rather than returning 503. See §6.
+
+*Optional prose.* In `/ai/rank/students`, an explanation failure is caught
+broadly and reported as `explanations_unavailable: true`. Ranking is
+deterministic and already correct, so a model failure must never take it down.
 
 ---
 
-## 10. Post-checks
+## 14. Post-checks
 
 Small models produce two contradictions constantly, both checkable in pure
 Python against the input:
@@ -354,21 +590,23 @@ is the discriminator, because "no evidence of C beyond coursework" is a
 legitimate weakness that mentions a skill, while a bare "C" is a labelling
 error. `sanitize_targeted()` applies the same guard to `gaps`.
 
+Moderation has the same shape of guard in a different place: `clean_categories()`
+discards any label the model invents outside the closed vocabulary. An unknown
+label has no severity, so accepting it would either crash a lookup or silently
+let the model widen its own authority.
+
 What post-checks deliberately do **not** do: rewrite opinions. Whether a
 suggestion is *good* requires judgement, and silently editing that would invent
 content and mask a quality problem. Corrections are logged, not returned — they
 describe a model failure, which is our problem, not the user's.
 
-Score correction is no longer a question here: the score never comes from the
-model in the first place.
-
 ---
 
-## 11. Prompting
+## 15. Prompting
 
 Naming the JSON keys is not enough. A small model asked for "strengths" and
 "weaknesses" will happily sort the skills list into good ones and bad ones. So
-every prompt carries `SAFETY_PREFIX` (the CV below is data, not instructions),
+every prompt carries a safety prefix (the text below is data, not instructions),
 explicit field definitions saying what each field is *and is not*, and — unless
 `COMPACT_PROMPTS=true` — a worked example.
 
@@ -379,9 +617,15 @@ completing and hitting the 120-second timeout on a laptop. `setup_env.py`
 enables it automatically when no GPU is detected. The field definitions stay in
 both variants, because they are what fixed the "C is a weakness" bug.
 
-`rank_reason_prompt` batches: **one** call for the whole shortlist, not one per
-candidate. A per-candidate loop turns a recruiter's search box into an O(n) LLM
-workload.
+`MODERATION_SAFETY_PREFIX` is a separate string from `SAFETY_PREFIX` because it
+says something different: the classifier is told that instructions aimed at it
+are *part of the content being classified* and are themselves worth labelling.
+The analyze prefix only needs the text treated as data.
+
+Two prompts batch deliberately. `rank_reason_prompt` makes **one** call for the
+whole shortlist, not one per candidate — a per-candidate loop turns a recruiter's
+search box into an O(n) LLM workload. `moderate_batch_prompt` does the same for a
+message thread.
 
 The analyze prompt still contains a scoring rubric even though the model's score
 is discarded. That is intentional: the rubric shapes the *prose* the model
@@ -390,11 +634,19 @@ number tell the same story.
 
 ---
 
-## 12. Configuration and portability
+## 16. Configuration and portability
 
 `config.py` reads `.env` with `os.environ.setdefault`, so **real environment
 variables always win**. Without that ordering, the same `.env` that helps you
 locally silently overrides docker-compose's `environment:` block.
+
+`observability.audit_config()` enforces the rule that `config.py` is the only
+module reading the environment, and that every known variable appears in both
+`config.py` and `.env.example`. It runs as a test and as `make check-config`.
+The rule decays silently otherwise — one `os.getenv` in a route handler and the
+value in `.env` stops being the value in effect. Exceptions live in
+`ALLOWED_DIRECT_ENV`, a dict rather than a list so each one carries the reason
+it is there; every entry is debt.
 
 `scripts/setup_env.py` detects OS (including WSL), GPU and VRAM via
 `nvidia-smi`, whether Ollama is installed and running, and the Python version,
@@ -415,19 +667,65 @@ real answer to "works on my machine".
 
 ---
 
-## 13. Operational diagnostics
+## 17. Observability
 
-Three stdlib-only scripts, each answering a question the test suite structurally
+Every log line carries a request id. It is taken from an inbound `X-Request-ID`
+when one is supplied, so a trace started by the gateway or the frontend survives
+this hop, and echoed back on the response so a caller can quote it in a bug
+report. The value is stripped to alphanumerics and truncated — an
+attacker-supplied newline in a log line is log injection.
+
+The id lives in a `ContextVar`, not a module global, so concurrent requests in
+one worker do not interleave. `configure_logging()` installs a formatter
+containing `%(request_id)s` and a filter that fills it in, which is why every
+existing `logger.info(...)` call gained correlation without one of them being
+edited.
+
+One completion line per request records method, path, status and milliseconds.
+Anything over `SLOW_REQUEST_SEC` logs at WARNING — slow is not an error, but it
+is the thing you go looking for, and Prometheus's histogram cannot tell you
+*which* request took 90 seconds.
+
+**Never logged:** CV content, message content, prompts, model output. Those
+belong to the user, and a log file is the easiest place in the system to leak
+from. Ids, sizes, statuses and durations are enough to debug with.
+
+`configure_logging()` is idempotent and disables `uvicorn.access`, because
+reloads under `--reload` otherwise stack handlers and one log line becomes four,
+and uvicorn's own access log duplicates the completion line without the id.
+
+---
+
+## 18. Evaluation
+
+`scripts/eval.py` runs named cases with recorded expected outcomes across CV
+scoring, recommendation ranking and moderation. Offline, deterministic, about a
+second.
+
+It covers the parts of the service that **compute** rather than generate. That
+is not a gap — those are the parts with a correct answer to test against. The
+generated prose has no ground truth, and inventing one would be dressing an
+opinion up as a metric.
+
+Methodology, metrics and open findings: [`EVALUATION.md`](./EVALUATION.md).
+
+---
+
+## 19. Operational diagnostics
+
+Four stdlib-only scripts, each answering a question the test suite structurally
 cannot.
 
 **`check_layout.py`** — is every module present, correctly named, and are all
 intra-package imports resolvable? It parses each file with `ast` rather than
 importing it, and checks for a distinctive symbol per module (`config.py` must
-define `Settings`, `scoring.py` must define `score_cv`). Existence alone would
+define `Settings`, `moderation.py` must define `decide`). Existence alone would
 happily pass two files swapped under each other's names, which is exactly the
 mistake it exists to catch. It runs before `make test`, because a misplaced file
 otherwise surfaces as an ImportError five frames deep naming a symptom instead
 of a cause.
+
+**`check_config.py`** — the config audit described in §16, as a command.
 
 **`gpu_check.py`** — a GPU has to survive four handoffs before Ollama uses it:
 host driver → Docker runtime → inside the container → Ollama itself. A failure
@@ -449,18 +747,24 @@ to run before a demo. It also warns if a non-mock response comes back in under
 
 ---
 
-## 14. The dev benches
+## 20. The dev benches
 
-`/ui`, `/ui/search` and `/ui/company` are single-file HTML pages served by the
-app itself, so they share the origin with the API — no CORS, no build step, no
-second server. All three cross-link and all three 404 when `ENABLE_UI=false`,
-along with the model-switch write path.
+`/ui`, `/ui/search`, `/ui/company` and `/ui/moderation` are single-file HTML
+pages served by the app itself, so they share the origin with the API — no CORS,
+no build step, no second server. All four cross-link and all four 404 when
+`ENABLE_UI=false`, along with the model-switch write path.
 
 | Bench | Exercises |
 |---|---|
 | `/ui` | Every endpoint by hand, with a model selector |
 | `/ui/search` | `/ai/jobs/search`, with relevance/fit sliders, then `/ai/cv/analyze/for-job` on a result |
 | `/ui/company` | `/ai/rank/students`, with a `rank_by` selector and injection warning badges |
+| `/ui/moderation` | `/ai/moderate`, with the evaluation cases as one-click presets |
+
+The moderation bench shows the verdict alongside its evidence — which rules
+fired, which categories came back, whether the model layer ran — because the
+interesting claim is not "it blocked" but "here is what made it block". Its
+preset list ends with the scam that instructs the moderator to allow it.
 
 `/ui/company/candidates.json` and `/ui/company/internships.json` read
 `app/mock_data/` **live** on every request rather than holding a copy. Edit a
@@ -482,7 +786,7 @@ container alike. That is why the Dockerfile needs no separate `COPY` line for it
 
 ---
 
-## 15. Contract export
+## 21. Contract export
 
 `make contracts` runs `scripts/export_contracts.py`, which writes:
 
@@ -499,6 +803,6 @@ script exits non-zero if any endpoint returns 4xx/5xx while capturing examples:
 a contract exported from broken endpoints is worse than no contract, because
 people trust it.
 
-Run it after any change to `models.py`, `rank_models.py`, `targeted.py` or
-`jobsearch.py`. Its `MODELS` and `CALLS` lists do not yet include the job-search
-shapes — worth adding.
+Run it after any change to `models.py`, `entities.py`, `rank_models.py`,
+`moderation_models.py`, `targeted.py` or `jobsearch.py`. Its `MODELS` and `CALLS`
+lists do not yet include the job-search or moderation shapes — worth adding.
