@@ -57,6 +57,12 @@ from .moderation_models import (
     ModerateBatchRequest, ModerateBatchResponse, ModerateBatchResult,
 )
 from .injection import scan_text
+from .rag.corpus import build_corpus                              # noqa: E402
+from .rag.ground import ground, is_refusal, no_context_answer     # noqa: E402
+from .rag.retrieve import build_context, retrieve, retrieval_mode # noqa: E402
+from .rag_models import RagAskRequest, RagAskResponse, RagSource  # noqa: E402
+from .ollama_client import MOCK_RAG                               # noqa: E402
+
 
 configure_logging(settings.LOG_LEVEL)
 logger = logging.getLogger("ai-service")
@@ -110,6 +116,66 @@ except ImportError:  # pragma: no cover
 
 
 # ---------------------------------------------------------------- routes
+
+@app.post("/ai/rag/ask", response_model=RagAskResponse, tags=["rag"])
+async def rag_ask(req: RagAskRequest) -> RagAskResponse:
+    """
+    Answer a question from the supplied documents, and nothing else.
+
+    Two departures from the usual failure policy, both for the same
+    reason: retrieval is deterministic and already correct, so a model
+    problem must cost the prose, not the answer.
+
+      * nothing retrieved -> refuse in Python, never call the model
+      * model unavailable -> 200 with sources and grounded=false
+    """
+    documents = build_corpus(req.documents, req.document_type)
+    results = await retrieve(req.question, documents, req.top_k)
+    sources = [RagSource(**r.as_source()) for r in results]
+
+    if not results:
+        logger.info("RAG: no match across %d documents", len(documents))
+        return RagAskResponse(
+            answer=no_context_answer(req.question),
+            sources=[], grounded=False, retrieval_mode="none",
+            documents_searched=len(documents), documents_retrieved=0,
+        )
+
+    context = build_context(results, settings.RAG_CONTEXT_CHARS)
+
+    try:
+        data = await generate_json(prompts.rag_prompt(req.question, context),
+                                   MOCK_RAG)
+        raw_answer = (data or {}).get("answer", "") if isinstance(data, dict) else ""
+    except OllamaError as exc:
+        logger.warning("RAG generation unavailable, sources only: %s", exc)
+        return RagAskResponse(
+            answer="The answer could not be generated right now. "
+                   "The most relevant documents are listed below.",
+            sources=sources, grounded=False,
+            retrieval_mode=retrieval_mode(results),
+            documents_searched=len(documents),
+            documents_retrieved=len(results),
+        )
+
+    verdict = ground(raw_answer, [r.document.id for r in results])
+    cited = set(verdict.cited_ids)
+    for source in sources:
+        source.cited = source.id in cited
+
+    if verdict.invented_ids:
+        logger.warning("RAG: model cited %d documents never retrieved: %s",
+                       len(verdict.invented_ids), verdict.invented_ids)
+
+    return RagAskResponse(
+        answer=verdict.answer,
+        sources=sources,
+        grounded=verdict.grounded or is_refusal(verdict.answer),
+        retrieval_mode=retrieval_mode(results),
+        documents_searched=len(documents),
+        documents_retrieved=len(results),
+        invented_citations=verdict.invented_ids,
+    )
 
 @app.get("/", tags=["meta"])
 def root():
@@ -683,6 +749,10 @@ async def moderate(req: ModerateRequest) -> ModerateResponse:
 @app.get("/ui/moderation", include_in_schema=False)
 async def ui_moderation():
     return _ui_file("moderation.html", "text/html")
+
+@app.get("/ui/rag", include_in_schema=False)
+async def ui_rag():
+    return _ui_file("rag.html", "text/html")
 
 @app.post("/ai/moderate/batch", response_model=ModerateBatchResponse,
           tags=["moderation"])

@@ -51,6 +51,14 @@ EXPECTED_APP_MODULES = {
     "observability.py": "configure_logging",
 }
 
+EXPECTED_RAG_MODULES = {
+    "bm25.py": "BM25",
+    "corpus.py": "Document",
+    "embed.py": "EmbeddingCache",
+    "ground.py": "Grounded",
+    "retrieve.py": "Retrieved",
+}
+
 
 def top_level_names(path: pathlib.Path) -> set:
     """Module-level defs, classes and assignments. Never imports the file."""
@@ -96,6 +104,23 @@ def main() -> int:
     if not APP.is_dir():
         print(f"FAIL: no app/ directory at {ROOT}")
         return 1
+
+    rag = APP / "rag"
+    if not rag.is_dir():
+        problems.append("app/rag/ directory is missing")
+    else:
+        for filename, symbol in EXPECTED_RAG_MODULES.items():
+            path = rag / filename
+            if not path.exists():
+                problems.append(f"app/rag/{filename} is missing")
+                continue
+            names = top_level_names(path)
+            bad = [n for n in names if n.startswith("__unparseable__")]
+            if bad:
+                problems.append(f"app/rag/{filename} does not parse — {bad[0]}")
+            elif symbol not in names:
+                problems.append(
+                    f"app/rag/{filename} does not define '{symbol}'")
 
     # 1. every expected module exists and holds what its name promises
     for filename, symbol in EXPECTED_APP_MODULES.items():
@@ -145,18 +170,25 @@ def main() -> int:
                     f"move it: mv tests/{path.name} app/{path.name}")
 
     # 4. every relative import in app/ resolves to a real file
-    for path in sorted(APP.glob("*.py")):
+    for path in sorted(APP.rglob("*.py")):
         try:
             tree = ast.parse(path.read_text())
         except (OSError, SyntaxError):
             continue
         for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
-                target = APP / f"{node.module}.py"
-                if not target.exists() and not (APP / node.module).is_dir():
+            if isinstance(node, ast.ImportFrom) and node.level:
+                base = path.parent
+                for _ in range(node.level - 1):
+                    base = base.parent
+                rel = (node.module or "").replace(".", "/")
+                target = base / f"{rel}.py"
+                if not target.exists():
+                    target = base / rel / "__init__.py"
+                if not target.exists():
                     problems.append(
-                        f"app/{path.name} imports '.{node.module}' but "
-                        f"app/{node.module}.py does not exist")
+                        f"{path.relative_to(ROOT)} imports "
+                        f"'{'.' * node.level}{node.module or ''}' but "
+                        f"{target.relative_to(ROOT)} does not exist")
 
     if problems:
         print(f"\n{len(problems)} layout problem(s):\n")
@@ -165,7 +197,8 @@ def main() -> int:
         print()
         return 1
 
-    print(f"Layout OK — {len(EXPECTED_APP_MODULES)} modules, all imports resolve.")
+    total_modules = len(EXPECTED_APP_MODULES) + len(EXPECTED_RAG_MODULES)
+    print(f"Layout OK — {total_modules} modules, all imports resolve.")
     return 0
 
 

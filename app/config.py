@@ -52,6 +52,21 @@ class Settings:
     SERVICE_NAME: str = "ai-service"
     VERSION: str = "0.3.1"
 
+        # ---------- rag ----------
+    #
+    # Documents arrive per request, so this cap is what stands between a
+    # caller and an unbounded embedding job.
+    MAX_RAG_DOCUMENTS: int = _int("MAX_RAG_DOCUMENTS", 400)
+    MAX_RAG_QUESTION_CHARS: int = _int("MAX_RAG_QUESTION_CHARS", 500)
+    RAG_CONTEXT_CHARS: int = _int("RAG_CONTEXT_CHARS", 6000)
+
+    RAG_EMBED_MODEL: str = os.getenv("RAG_EMBED_MODEL", "nomic-embed-text")
+    RAG_EMBED_TIMEOUT: int = _int("RAG_EMBED_TIMEOUT", 60)
+    # Anchored to this file, like the fixture directory, so Docker's
+    # COPY puts it where the code looks for it.
+    RAG_CACHE_PATH: str = os.path.join(
+        os.path.dirname(__file__), "mock_data", ".rag_cache.json")
+
     # ---------- mode ----------
 
     # Mock mode returns canned JSON instead of calling Ollama, so a

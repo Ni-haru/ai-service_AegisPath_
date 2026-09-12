@@ -75,6 +75,9 @@ MOCK_SKILLS: dict = {
 
 MOCK_MODERATE = {"categories": [], "reasons": []}
 
+MOCK_RAG = {"answer": "Mock mode: retrieval ran, generation did not. "
+                      "The retrieved documents are listed as sources."}
+
 def mock_improve(section: str, content: str) -> dict:
     """Built per-request so 'original' echoes the caller's real input."""
     return {

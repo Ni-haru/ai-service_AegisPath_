@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>rag bench — ai-service</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg:      #0d0f12;
+    --panel:   #14171c;
+    --rule:    #262b33;
+    --ink:     #d7dae0;
+    --dim:     #8a919e;
+    --mono:    ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+    --hit:     #5aa469;
+    --miss:    #c9a227;
+    --both:    #6c8ebf;
+    --bad:     #c25450;
+  }
+
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }  /* see /ui/moderation for why this line exists */
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--mono);
+    font-size: 13.5px;
+    line-height: 1.6;
+  }
+
+  header {
+    display: flex; align-items: baseline; gap: 18px; flex-wrap: wrap;
+    padding: 14px 20px; border-bottom: 1px solid var(--rule);
+  }
+  h1 { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: .02em; }
+  .meta { color: var(--dim); font-size: 12px; }
+  nav a {
+    color: var(--dim); text-decoration: none; margin-right: 14px;
+    border-bottom: 1px solid transparent; padding-bottom: 2px;
+  }
+  nav a:hover, nav a:focus-visible { color: var(--ink); border-bottom-color: var(--rule); }
+  nav a[aria-current] { color: var(--ink); border-bottom-color: var(--ink); }
+
+  main {
+    display: grid;
+    grid-template-columns: 320px minmax(0, 1fr) minmax(0, 1fr);
+    min-height: calc(100vh - 52px);
+  }
+  .col { padding: 20px; border-right: 1px solid var(--rule); overflow-y: auto; }
+  .col:last-child { border-right: 0; }
+
+  h2 { font-size: 12px; font-weight: 600; color: var(--dim); margin: 0 0 12px; letter-spacing: .02em; }
+
+  label { display: block; color: var(--dim); font-size: 12px; margin-bottom: 6px; margin-top: 14px; }
+  textarea, select {
+    width: 100%; background: var(--panel); color: var(--ink);
+    border: 1px solid var(--rule); border-radius: 2px;
+    font-family: var(--mono); font-size: 13px; padding: 10px 12px;
+  }
+  textarea { min-height: 70px; resize: vertical; }
+  textarea:focus-visible, select:focus-visible, button:focus-visible {
+    outline: 2px solid var(--both); outline-offset: 1px;
+  }
+
+  button {
+    background: var(--panel); color: var(--ink); border: 1px solid var(--rule);
+    border-radius: 2px; font-family: var(--mono); font-size: 13px;
+    padding: 9px 16px; cursor: pointer; margin-top: 12px; width: 100%;
+  }
+  button:hover:not(:disabled) { border-color: var(--dim); }
+  button:disabled { opacity: .5; cursor: default; }
+
+  .preset {
+    display: block; width: 100%; text-align: left; padding: 8px 10px;
+    margin-bottom: 6px; background: none; border: 1px solid var(--rule); margin-top: 0;
+  }
+  .preset:hover { border-color: var(--dim); }
+
+  .pool-item {
+    padding: 6px 8px; border: 1px solid var(--rule); border-radius: 2px;
+    margin-bottom: 5px; font-size: 12px; color: var(--dim);
+  }
+  .pool-count { color: var(--ink); }
+
+  /* --- retrieval column --- */
+  .doc {
+    border: 1px solid var(--rule); border-left-width: 3px; border-radius: 2px;
+    padding: 10px 12px; margin-bottom: 8px; font-size: 12.5px;
+  }
+  .doc.both     { border-left-color: var(--both); }
+  .doc.lexical  { border-left-color: var(--hit); }
+  .doc.semantic { border-left-color: var(--miss); }
+  .doc.cited    { background: rgba(108,142,191,.08); }
+  .doc-head { display: flex; justify-content: space-between; gap: 8px; }
+  .doc-title { color: var(--ink); }
+  .doc-meta { color: var(--dim); font-size: 11px; white-space: nowrap; }
+  .doc-tags { margin-top: 4px; }
+  .tag {
+    display: inline-block; padding: 1px 6px; margin: 3px 4px 0 0;
+    border: 1px solid var(--rule); border-radius: 2px; font-size: 10.5px; color: var(--dim);
+  }
+  .tag.cited-tag { border-color: var(--both); color: var(--both); }
+
+  /* --- answer column --- */
+  .answer-box {
+    border: 1px solid var(--rule); border-left-width: 3px; padding: 16px;
+    border-left-color: var(--rule);
+  }
+  .answer-box[data-grounded="true"]  { border-left-color: var(--hit); }
+  .answer-box[data-grounded="false"] { border-left-color: var(--miss); }
+  .answer-text { white-space: pre-wrap; }
+  .answer-text .cite {
+    color: var(--both); border-bottom: 1px dotted var(--both); cursor: help;
+  }
+  .status-line { color: var(--dim); font-size: 12px; margin-top: 14px; }
+  .status-line b { color: var(--ink); }
+
+  .warn-box {
+    margin-top: 14px; padding: 10px 12px; border: 1px solid var(--bad);
+    border-radius: 2px; font-size: 12px; color: var(--bad);
+  }
+
+  details { margin-top: 18px; }
+  summary { cursor: pointer; color: var(--dim); font-size: 12px; }
+  pre {
+    margin-top: 10px; padding: 12px 14px; background: var(--panel);
+    border: 1px solid var(--rule); border-radius: 2px; font-size: 12px;
+    white-space: pre-wrap; word-break: break-word; max-height: 300px; overflow: auto;
+  }
+
+  .idle { color: var(--dim); }
+
+  @media (max-width: 1000px) {
+    main { grid-template-columns: 1fr; }
+    .col { border-right: 0; border-bottom: 1px solid var(--rule); }
+  }
+</style>
+
+<header>
+  <h1>rag bench</h1>
+  <span class="meta" id="version">connecting…</span>
+  <nav>
+    <a href="/ui">bench</a>
+    <a href="/ui/search">search</a>
+    <a href="/ui/company">company</a>
+    <a href="/ui/moderation">moderation</a>
+    <a href="/ui/rag" aria-current="page">rag</a>
+  </nav>
+</header>
+
+<main>
+  <div class="col">
+    <h2>Question</h2>
+    <textarea id="question" spellcheck="false"
+      placeholder="Which internships involve Docker?"></textarea>
+
+    <label for="doctype">Document type</label>
+    <select id="doctype">
+      <option value="internship" selected>internship</option>
+      <option value="company">company</option>
+    </select>
+
+    <button class="primary" id="run">Ask</button>
+
+    <h2 style="margin-top:26px">Presets</h2>
+    <div id="presets"></div>
+
+    <h2 style="margin-top:26px">Document pool</h2>
+    <div class="pool-item">
+      <span class="pool-count" id="pool-count">loading…</span> internships,
+      loaded live from <code>app/mock_data/</code>
+    </div>
+    <p class="meta">Same pool the company bench uses. Edit a fixture file on
+      disk and re-run to see the change.</p>
+  </div>
+
+  <div class="col" id="retrieval-col">
+    <h2>Retrieved <span id="retrieved-count" class="meta"></span></h2>
+    <div id="docs"><p class="idle">Ask a question to see what gets retrieved.</p></div>
+  </div>
+
+  <div class="col">
+    <h2>Answer</h2>
+    <div class="answer-box" data-grounded="none" id="answer-box">
+      <div class="answer-text idle" id="answer-text">No question asked yet.</div>
+      <div class="status-line" id="status-line"></div>
+      <div class="warn-box" id="warn-box" hidden></div>
+    </div>
+
+    <details>
+      <summary>Raw response</summary>
+      <pre id="raw">—</pre>
+    </details>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let POOL = [];
+
+const PRESETS = [
+  "Which internships involve Docker or Kubernetes?",
+  "What internships require Python?",
+  "Are there any internships that don't require programming?",
+  "Which internships mention machine learning or PyTorch?",
+  "What internships require Rust and Erlang?",   // deliberately unmatched
+];
+
+function renderPresets() {
+  const host = $("presets");
+  PRESETS.forEach(q => {
+    const b = document.createElement("button");
+    b.className = "preset";
+    b.textContent = q;
+    b.onclick = () => { $("question").value = q; run(); };
+    host.appendChild(b);
+  });
+}
+
+async function loadPool() {
+  try {
+    const r = await fetch("/ui/company/internships.json");
+    const d = await r.json();
+    POOL = d.internships || d || [];
+  } catch {
+    POOL = [];
+  }
+  $("pool-count").textContent = POOL.length || "0";
+}
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"']/g, c => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+}
+
+function linkCitations(text, sourceIds) {
+  let out = escapeHtml(text);
+  sourceIds.forEach(id => {
+    const esc = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    out = out.replace(new RegExp(`\\[${esc}\\]`, "g"),
+      `<span class="cite" title="${id}">[${id}]</span>`);
+  });
+  return out;
+}
+
+function renderDocs(sources) {
+  const host = $("docs");
+  $("retrieved-count").textContent = sources.length ? `(${sources.length})` : "";
+  if (!sources.length) {
+    host.innerHTML = `<p class="idle">Nothing matched this question in the pool.</p>`;
+    return;
+  }
+  host.innerHTML = sources.map(s => `
+    <div class="doc ${s.matched_by}${s.cited ? " cited" : ""}">
+      <div class="doc-head">
+        <span class="doc-title">#${s.rank} ${escapeHtml(s.title)}</span>
+        <span class="doc-meta">${s.score.toFixed(3)}</span>
+      </div>
+      <div class="doc-tags">
+        <span class="tag">${s.matched_by}</span>
+        <span class="tag">${s.id}</span>
+        ${s.cited ? '<span class="tag cited-tag">cited in answer</span>' : ""}
+      </div>
+    </div>
+  `).join("");
+}
+
+function setIdle(text) {
+  $("answer-box").dataset.grounded = "none";
+  $("answer-text").className = "answer-text idle";
+  $("answer-text").textContent = text;
+  $("status-line").textContent = "";
+  $("warn-box").hidden = true;
+  $("docs").innerHTML = `<p class="idle">${text}</p>`;
+  $("retrieved-count").textContent = "";
+}
+
+function render(body) {
+  $("answer-box").dataset.grounded = String(body.grounded);
+  $("answer-text").className = "answer-text";
+  const citedIds = body.sources.filter(s => s.cited).map(s => s.id);
+  $("answer-text").innerHTML = linkCitations(body.answer, citedIds);
+
+  $("status-line").innerHTML =
+    `mode=<b>${body.retrieval_mode}</b> · ` +
+    `grounded=<b>${body.grounded}</b> · ` +
+    `retrieved ${body.documents_retrieved}/${body.documents_searched}`;
+
+  if (body.invented_citations.length) {
+    $("warn-box").hidden = false;
+    $("warn-box").textContent =
+      `Model cited ${body.invented_citations.join(", ")} — never retrieved. `
+      + `Stripped from the answer before you saw it.`;
+  } else {
+    $("warn-box").hidden = true;
+  }
+
+  renderDocs(body.sources);
+}
+
+async function run() {
+  const question = $("question").value.trim();
+  if (!question) { setIdle("Type a question first."); return; }
+  if (!POOL.length) { setIdle("No documents loaded — is the service running?"); return; }
+
+  $("run").disabled = true;
+  setIdle("Retrieving…");
+
+  try {
+    const resp = await fetch("/ai/rag/ask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        question,
+        documents: POOL,
+        document_type: $("doctype").value,
+        top_k: 5,
+      }),
+    });
+    const body = await resp.json();
+    $("raw").textContent = JSON.stringify(body, null, 2);
+
+    if (!resp.ok) {
+      setIdle(resp.status === 429
+        ? "Rate limited. Wait a moment and try again."
+        : (body.detail || `request failed (${resp.status})`));
+      return;
+    }
+    render(body);
+  } catch (err) {
+    setIdle("Could not reach the service: " + err.message);
+  } finally {
+    $("run").disabled = false;
+  }
+}
+
+$("run").onclick = run;
+$("question").addEventListener("keydown", e => {
+  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); run(); }
+});
+
+(async function init() {
+  renderPresets();
+  await loadPool();
+  try {
+    const d = await (await fetch("/")).json();
+    $("version").textContent = `${d.service} v${d.version} · ${d.mode} · ${d.model}`;
+  } catch {
+    $("version").textContent = "service unreachable";
+  }
+})();
+</script>
