@@ -183,6 +183,12 @@ or dispute it. Asking a small model to do set intersection is exactly how you ge
 | `runtime.py` | The in-memory active-model override. |
 | `matching.py` | Student side: one student, many internships, no query. |
 | `ranking.py` | Company side: one internship, many students, three orderings. |
+| `rag_models.py` | Retrieval contract. `DocumentType` is a closed `Literal` kept in step with the converters. |
+| `rag/corpus.py` | Entity → `Document`: flattening, ids, content hashing, dedup. |
+| `rag/bm25.py` | Lexical ranking. Pure stdlib, no index persistence. |
+| `rag/embed.py` | Embeddings and the content-hash cache. The only RAG module that talks to Ollama. |
+| `rag/retrieve.py` | Fusion of the two rankings, and the context block handed to the model. |
+| `rag/ground.py` | Citation verification: which retrieved ids the answer actually used, and which it invented. |
 | `postcheck.py` | Removes model output that contradicts the input CV. |
 | `fixtures.py` | Loads `app/mock_data/` for the dev benches. |
 | `main.py` | Routes, CORS, metrics, middleware, and the exception→status-code translation. |
@@ -749,10 +755,10 @@ to run before a demo. It also warns if a non-mock response comes back in under
 
 ## 20. The dev benches
 
-`/ui`, `/ui/search`, `/ui/company` and `/ui/moderation` are single-file HTML
-pages served by the app itself, so they share the origin with the API — no CORS,
-no build step, no second server. All four cross-link and all four 404 when
-`ENABLE_UI=false`, along with the model-switch write path.
+`/ui`, `/ui/search`, `/ui/company`, `/ui/moderation` and `/ui/rag` are
+single-file HTML pages served by the app itself, so they share the origin with
+the API — no CORS, no build step, no second server. All five cross-link and all
+five 404 when `ENABLE_UI=false`, along with the model-switch write path.
 
 | Bench | Exercises |
 |---|---|
@@ -760,6 +766,7 @@ no build step, no second server. All four cross-link and all four 404 when
 | `/ui/search` | `/ai/jobs/search`, with relevance/fit sliders, then `/ai/cv/analyze/for-job` on a result |
 | `/ui/company` | `/ai/rank/students`, with a `rank_by` selector and injection warning badges |
 | `/ui/moderation` | `/ai/moderate`, with the evaluation cases as one-click presets |
+| `/ui/rag` | `/ai/rag/ask`, showing retrieval mode, which retriever matched each source, and which the answer cited |
 
 The moderation bench shows the verdict alongside its evidence — which rules
 fired, which categories came back, whether the model layer ran — because the
@@ -806,3 +813,52 @@ people trust it.
 Run it after any change to `models.py`, `entities.py`, `rank_models.py`,
 `moderation_models.py`, `targeted.py` or `jobsearch.py`. Its `MODELS` and `CALLS`
 lists do not yet include the job-search or moderation shapes — worth adding.
+
+---
+
+## 22. Retrieval (RAG)
+
+`POST /ai/rag/ask` answers from the documents in the request and from nothing
+else.
+
+**No stored corpus.** The backend already holds the internships, companies and
+students; sending them with the question means this service keeps no second copy
+to secure, and no index to go stale. It is the wrong shape past a few hundred
+documents — see `DATA_MODEL.md` for the pgvector table that replaces it — and
+the right one now, which is why `retrieve()` is the only function the endpoint
+knows about: swapping the backend does not reach upward.
+
+**Fusion by rank, not by score.** BM25 scores are unbounded and depend on corpus
+statistics; cosine similarities sit in a narrow band. Any weighted sum of the two
+needs recalibrating for every corpus, and the weight that works on eleven
+internships is wrong on four hundred. Reciprocal rank fusion reads only
+positions, so it needs no calibration and cannot be skewed by a corpus whose
+BM25 scores happen to run large. `k=60` damps the head of each list so one
+retriever cannot win on rank alone.
+
+Both backends are searched deeper than the final cut. A document ranked 8th by
+one and 2nd by the other is usually the answer, and it is only reachable if both
+lists run past `top_k`.
+
+**Grounding is verification, not trust.** Each document enters the prompt
+labelled with the id the model must cite. `ground.py` then intersects the ids in
+the answer with the ids actually retrieved. An invented id is stripped and
+reported in `invented_citations`, and `grounded` goes false. This is the scoring
+rule from section 1 applied to citations: the model writes prose, Python decides
+what is true.
+
+**Three degradations, each chosen deliberately.** No embeddings means
+lexical-only retrieval, reported as `retrieval_mode: "lexical"` rather than
+hidden. No model means the sources are returned with `grounded: false`, because
+the retrieval was correct and only the prose is missing. Nothing retrieved means
+the refusal is written in Python with no model call at all — there is no context
+to answer from, so there is nothing to ask about.
+
+**The cache is keyed by content hash and by model name.** An unchanged corpus is
+embedded once; an edited document gets a new hash and re-embeds itself. The model
+name is part of the key space because vectors from two embedding models are not
+comparable, and mixing them produces plausible nonsense rather than an error.
+
+**Known gap.** Retrieval has unit tests but no suite in `make eval`, so there are
+no recall numbers — the one part of this service whose behaviour is asserted
+structurally rather than measured.

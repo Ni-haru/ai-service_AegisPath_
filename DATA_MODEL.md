@@ -29,7 +29,9 @@ scored as values.
 ### `companies` — new
 
 Internships currently have no owner, which makes *"which companies work with
-Python?"* unanswerable. That is one of the questions RAG is supposed to handle.
+Python?"* unanswerable. `POST /ai/rag/ask` can already answer that shape of
+question from documents passed in the request — what is missing is the company
+record to pass.
 
 | Column | Type | Notes |
 |---|---|---|

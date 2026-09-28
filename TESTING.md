@@ -46,6 +46,7 @@ seconds. If a test ever starts needing a live model, that is a bug in the test.
 | `tests/test_jobsearch.py` | Title relevance, filter-then-rank, the search bench |
 | `tests/test_fixtures.py` | The `app/mock_data/` loader |
 | `tests/test_failure_modes.py` | `MOCK_MODE=false` failure paths |
+| `tests/test_rag.py` | Corpus building, BM25, the embedding cache, rank fusion, grounding, the endpoint, and the type/converter invariants |
 
 Per-file counts drift with every commit, so they are not listed here — 
 `pytest --collect-only -q | tail -1` gives the current total.
@@ -526,7 +527,7 @@ the wiring, not the model.
 note that `export_contracts.py` does not yet export the job-search or moderation
 shapes, so that gap is worth closing.
 
-The four benches are checked only for being served, cross-linking, and
+The five benches are checked only for being served, cross-linking, and
 disappearing when `ENABLE_UI=false`. Their JavaScript is not tested — click
 through them after changing the HTML. That is not theoretical: the moderation
 bench shipped with stale rows staying visible under "checking…", because

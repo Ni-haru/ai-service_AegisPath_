@@ -315,7 +315,7 @@ and docker-compose `environment:` both win.
 | `OLLAMA_CONNECT_TIMEOUT` | `5` | Also the whole budget for probe calls |
 | `OLLAMA_READ_TIMEOUT` | `120` | Generation only. A dead host must fail in seconds; a slow model needs minutes |
 | `COMPACT_PROMPTS` | `false` | Drops the worked example from the analyze prompt. `setup_env.py` turns it on for CPU-only machines |
-| `ENABLE_UI` | `true` | Serves the four benches and the model-switch write path. Turn off anywhere externally reachable |
+| `ENABLE_UI` | `true` | Serves the five benches and the model-switch write path. Turn off anywhere externally reachable |
 | `CORS_ORIGINS` | `http://localhost:3000` | Comma-separated |
 | `LOG_LEVEL` | `INFO` | Score breakdowns are logged at INFO |
 | `SLOW_REQUEST_SEC` | `10` | Above this, the completion line logs at WARNING |

@@ -145,6 +145,14 @@ passes it untouched and relies entirely on the model. Adding French patterns is
 the obvious next increment, and the case file has no French cases yet — which
 means the harness currently cannot measure the gap it is describing.
 
+**Retrieval has no suite here at all.** `POST /ai/rag/ask` is covered by unit
+tests — fusion behaviour, grounding, degradation, the contract — but nothing in
+this harness measures whether the right documents come back. Recall@k over a set
+of questions with known-correct source ids is the missing piece, and until it
+exists RAG is the one feature in this service with no numbers against its name.
+Said plainly because the alternative is a reader assuming the three suites below
+cover everything the service does.
+
 ---
 
 ## What this does not prove
@@ -153,6 +161,8 @@ Worth saying before someone else does:
 
 - **Prose quality is unmeasured.** No suite checks whether an analysis is
   *useful*, only that it is well-formed and that the numbers around it are right.
+- **Retrieval quality is unmeasured.** The three suites are CV scoring,
+  moderation and recommendation. Retrieval is not among them.
 - **The case sets are small.** Eighteen and ten cases catch regressions; they do
   not establish accuracy on real traffic.
 - **Every case was written by the same person who wrote the code.** They encode
