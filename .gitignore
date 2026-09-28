@@ -5,3 +5,7 @@ __pycache__/
 venv/
 .run/
 .env
+# Embedding cache: generated at runtime, model-specific, can reach
+# megabytes on a real corpus. Never belongs in git.
+.rag_cache.json
+app/mock_data/.rag_cache.json

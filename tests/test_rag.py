@@ -440,3 +440,43 @@ def test_model_failure_degrades_to_sources_without_a_500():
     body = resp.json()
     assert body["sources"]
     assert body["grounded"] is False
+
+# --------------------------------------------------------------- invariants
+
+def test_every_declared_document_type_has_a_converter():
+    """
+    A type listed in DOCUMENT_TYPES but missing from _CONVERTERS passes
+    validation, converts nothing, and returns a polite "found nothing" —
+    indistinguishable from an empty corpus. This drifted once already
+    ("skill" and "note" were declared for months with no converter), so
+    the invariant is pinned rather than trusted.
+    """
+    from app.rag.corpus import DOCUMENT_TYPES, _CONVERTERS
+
+    assert set(DOCUMENT_TYPES) == set(_CONVERTERS), (
+        "DOCUMENT_TYPES and _CONVERTERS disagree: "
+        f"{set(DOCUMENT_TYPES) ^ set(_CONVERTERS)}"
+    )
+
+
+def test_request_model_accepts_exactly_the_convertible_types():
+    """The public contract must not advertise a type retrieval cannot serve."""
+    import typing
+    from app.rag.corpus import DOCUMENT_TYPES
+    from app.rag_models import DocumentType
+
+    assert set(typing.get_args(DocumentType)) == set(DOCUMENT_TYPES)
+
+
+def test_embedding_cache_path_is_not_committed():
+    """
+    The cache holds model-specific vectors and reaches megabytes on a
+    real corpus. It is written inside the app tree, so .gitignore is the
+    only thing standing between it and the repo.
+    """
+    import pathlib
+    from app.config import settings
+
+    gitignore = (pathlib.Path(__file__).parent.parent / ".gitignore").read_text()
+    cache_name = pathlib.Path(settings.RAG_CACHE_PATH).name
+    assert cache_name in gitignore, f"{cache_name} must be gitignored"

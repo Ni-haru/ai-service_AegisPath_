@@ -24,7 +24,14 @@ from typing import Any, Dict, List, NamedTuple, Optional, Sequence
 
 # Types a document can be. Closed, because retrieval filters on it and a
 # typo'd type would silently match nothing.
-DOCUMENT_TYPES = ("internship", "company", "student", "skill", "note")
+#
+# This tuple must stay in step with `_CONVERTERS` below: a type listed
+# here but missing a converter passes validation, produces no documents,
+# and returns a polite "nothing found" — a silent no-op that looks like
+# an empty corpus rather than the misconfiguration it is. "skill" and
+# "note" were listed here before they had converters; they are out until
+# they have them.
+DOCUMENT_TYPES = ("internship", "company", "student")
 
 MAX_DOC_CHARS = 4000       # per document, before hashing
 MAX_FIELD_ITEMS = 40       # per list field when flattening

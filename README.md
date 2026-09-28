@@ -50,6 +50,7 @@ first try.
 | POST | `/ai/jobs/search` | Relevance filter plus fit ranking, student side |
 | POST | `/ai/moderate` | Classify user content: `allow` / `warn` / `block`, with evidence |
 | POST | `/ai/moderate/batch` | Same for a list. One model call regardless of length |
+| POST | `/ai/rag/ask` | Answer a question from supplied documents only, with verified citations |
 | GET | `/ai/models` | Which model is answering, and what else is pulled |
 | POST | `/ai/models/active` | Switch model at runtime, in memory only |
 | GET | `/health` | Liveness: is the process up? |
@@ -58,7 +59,7 @@ first try.
 | GET | `/docs` | OpenAPI |
 
 Dev-only, served by the app itself: `/ui`, `/ui/search`, `/ui/company`,
-`/ui/moderation`. All four disappear when `ENABLE_UI=false`.
+`/ui/moderation`, `/ui/rag`. All five disappear when `ENABLE_UI=false`.
 
 ---
 
@@ -139,6 +140,58 @@ Try it at `/ui/moderation`. The case to look at is the scam that instructs the
 moderator to allow it: it blocks, with zero model input.
 
 Full reasoning in [`MODERATION.md`](./MODERATION.md).
+
+---
+
+## Retrieval (RAG)
+
+`POST /ai/rag/ask` answers a question from the documents supplied in the
+request, and from nothing else. No corpus is stored: the backend sends the
+internships, companies or students it already holds, so this service keeps no
+copy of anyone's data and there is no index to go stale.
+
+**Hybrid retrieval, fused by reciprocal rank.** BM25 finds documents sharing the
+query's words; embeddings find documents that mean the same thing in different
+words. The two are combined by *position*, not by score — BM25 scores are
+unbounded and corpus-dependent while cosine similarities cluster in a narrow
+band, so any weighted sum needs recalibrating per corpus. RRF reads only ranks,
+so it needs no tuning and cannot be skewed by a corpus whose BM25 scores run
+large. Each backend is searched deeper than the final cut, because a document
+ranked 8th by one retriever and 2nd by the other is usually the answer.
+
+**Degrades rather than fails.** Embeddings unavailable means lexical-only
+retrieval, reported honestly as `retrieval_mode: "lexical"` instead of
+`"hybrid"`. Model unavailable means the sources are still returned with
+`grounded: false` — the retrieval was correct, only the prose is missing. And
+when nothing is retrieved the refusal is written in Python, without a model call
+at all: there is no context to answer from, so there is nothing to ask.
+
+**Citations are verified, not trusted.** The model is given each document
+labelled with the exact id it must cite. `app/rag/ground.py` then checks every
+id in the answer against the ids actually retrieved. An id the model invented is
+stripped and reported in `invented_citations`, and `grounded` goes false. The
+same principle as everywhere else here: the model produces prose, Python decides
+what is true.
+
+`sources` reports what was retrieved *and* whether the answer used it, plus
+`matched_by` — `lexical`, `semantic` or `both`. Those are different questions,
+and the gap between them is where a wrong answer is diagnosed.
+
+Embeddings are cached by content hash, so an unchanged corpus is embedded once
+and an edited document re-embeds automatically. The cache is keyed by model
+name: vectors from two embedding models are not comparable, and mixing them
+produces nonsense rankings rather than an error.
+
+Try it at `/ui/rag`.
+
+**Known limits.** Retrieval quality has unit tests but no suite in `make eval`,
+so there are no recall numbers yet — the one part of this service whose
+behaviour is asserted only structurally. Documents are converted from three
+entity types (`internship`, `company`, `student`); anything else is rejected at
+the contract. And the whole corpus travels in the request body, capped at
+`MAX_RAG_DOCUMENTS`, which is the right shape at this scale and the wrong one
+past a few hundred documents — that is when the pgvector table in
+`DATA_MODEL.md` earns its place.
 
 ---
 
@@ -420,12 +473,14 @@ ai-service/
 │   ├── prompts.py           templates + SAFETY_PREFIX injection defence
 │   ├── ollama_client.py     Ollama wrapper, typed failures, streaming, mocks
 │   ├── runtime.py           in-memory active-model override
+│   ├── rag/                 retrieval: corpus, bm25, embeddings, fusion, grounding
+│   ├── rag_models.py        retrieval contract
 │   ├── matching.py          student-side recommendation scoring
 │   ├── ranking.py           company-side scoring, three orderings
 │   ├── postcheck.py         drops model output contradicting the input CV
 │   ├── fixtures.py          loads app/mock_data/ for the benches
 │   ├── main.py              routes, CORS, metrics, middleware, error translation
-│   ├── static/              playground, search, company, moderation benches
+│   ├── static/              playground, search, company, moderation, rag benches
 │   └── mock_data/           17 CVs (one adversarial), 11 internships, eval cases
 ├── injection_examples/      8 ready-to-paste attack payloads
 ├── tests/                   246 tests — see TESTING.md
@@ -450,14 +505,19 @@ ai-service/
 Kept honest on purpose. A clean-looking list nobody wrote down is worse than a
 real one.
 
-- `venv/` is still tracked in git (~2000 files) despite being in `.gitignore`.
-  `git rm -r --cached venv && git commit` fixes it.
 - `contracts/` is generated by `make contracts` but not committed yet, and
   `export_contracts.py` does not yet cover the job-search or moderation shapes.
 - `make remote` and `setup_env.py` both point at
   `notebooks/ollama_gpu_server.ipynb`, which is not in this repo.
 - `injection.scan_cv()` is defined but never called — injection warnings surface
   on `/ai/rank/students` and `/ai/moderate`, not on `/ai/cv/analyze`.
+- `make eval` has no retrieval suite, so RAG has no recall or precision numbers
+  the way CV, moderation and recommendation do. Its unit tests assert structure
+  and fusion behaviour, not answer quality.
+- The embedding cache is written inside `app/mock_data/` and its path is not an
+  environment variable, so in Docker it lives in the container layer and is lost
+  on restart. It is gitignored; relocating it to a volume needs the path to
+  become configurable first.
 - Rate-limit buckets are per-process, so multiple workers multiply the effective
   limit.
 - The moderation rule layer has English patterns only. French and Darija scam
@@ -489,8 +549,10 @@ real one.
 - `matching.score_match()` can become a thin wrapper over `fit.fit_breakdown()`
   once the frontend is on `/ai/recommend/detailed`. Separate commit, after the
   switch, not before.
-- RAG over internship, company and student documents with pgvector — the next
-  module. `DATA_MODEL.md` describes the `rag_documents` table it will need.
+- Move RAG from request-carried documents to a stored pgvector corpus once the
+  team's Postgres exists. `DATA_MODEL.md` describes the `rag_documents` table.
+  Retrieval sits behind a `Retriever` protocol precisely so this swap does not
+  reach the endpoint.
 - Merge `rank_models.py`, `targeted.py`, `jobsearch.py` and
   `moderation_models.py` contracts into `models.py` when they stop moving. They
   are separate to keep diffs additive.

@@ -23,7 +23,7 @@ so a single retriever cannot dominate on rank alone.
 import logging
 from typing import Dict, List, NamedTuple, Optional, Sequence
 
-from .bm25 import BM25, keyword_overlap
+from .bm25 import BM25
 from .corpus import Document
 from .embed import cosine, embed_documents, embed_query
 
@@ -31,10 +31,10 @@ logger = logging.getLogger("ai-service.rag.retrieve")
 
 RRF_K = 60
 
-# A document sharing no query term AND no meaningful similarity is not a
-# weak match, it is a non-match. Returning it fills a context slot with
-# something the answer cannot use.
-MIN_LEXICAL_OVERLAP = 0.0      # BM25 already drops zero-scoring documents
+# A document with no meaningful similarity is not a weak match, it is a
+# non-match. Returning it fills a context slot with something the answer
+# cannot use. There is no lexical equivalent of this threshold because
+# BM25 already drops zero-scoring documents before they reach fusion.
 MIN_VECTOR_SIMILARITY = 0.35
 
 
