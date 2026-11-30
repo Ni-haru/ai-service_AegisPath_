@@ -246,3 +246,136 @@ def test_limiter_is_built_from_settings_by_default():
     limiter = get_limiter()
     assert limiter.rpm == settings.RATE_LIMIT_RPM
     assert limiter.model_rpm == settings.RATE_LIMIT_MODEL_RPM
+
+
+# ---------------- model calls the path list used to miss ----------------
+#
+# /ai/rag/ask (embedding + generation) and /ai/rank/students with
+# explain_top (one generation) both reach Ollama, but were charged to the
+# general bucket only — 60/min of model calls instead of 10.
+
+RAG = {"question": "Which internships need Docker?",
+       "documents": [{"id": 1, "title": "Backend", "required_skills": ["Docker"]}]}
+
+RANK = {"internship": {"id": 1, "title": "t", "required_skills": ["python"]},
+        "students": [{"id": 1, "skills": ["python"]}]}
+
+SKILLS = {"cv": {"skills": ["python"]}}
+
+
+def test_rag_is_charged_the_model_budget(clock):
+    limiter = RateLimiter(rpm=100, model_rpm=2, time_fn=clock)
+    assert limiter.check("k", "/ai/rag/ask").allowed
+    assert limiter.check("k", "/ai/rag/ask").allowed
+    d = limiter.check("k", "/ai/rag/ask")
+    assert d.allowed is False
+    assert d.bucket == "model"
+
+
+def test_rag_endpoint_returns_429_on_the_model_bucket(clock):
+    set_limiter(RateLimiter(rpm=100, model_rpm=1, time_fn=clock))
+    assert client.post("/ai/rag/ask", json=RAG).status_code == 200
+    r = client.post("/ai/rag/ask", json=RAG)
+    assert r.status_code == 429
+    assert r.headers["X-RateLimit-Bucket"] == "model"
+
+
+def test_take_model_charges_only_the_model_bucket(clock):
+    limiter = RateLimiter(rpm=1, model_rpm=2, time_fn=clock)
+    assert limiter.take_model("k").allowed
+    assert limiter.take_model("k").allowed
+    d = limiter.take_model("k")
+    assert d.allowed is False and d.bucket == "model"
+    # The single general token is still there.
+    assert limiter.check("k", "/ai/recommend").allowed
+
+
+def test_ranking_without_explanations_never_spends_the_model_budget(clock):
+    set_limiter(RateLimiter(rpm=100, model_rpm=1, time_fn=clock))
+    assert client.post("/ai/cv/skills", json=SKILLS).status_code == 200   # spends it
+    for _ in range(5):
+        r = client.post("/ai/rank/students", json=RANK)
+        assert r.status_code == 200
+        assert r.json()["explanations_unavailable"] is False
+
+
+def test_ranking_explanations_are_charged_the_model_budget(clock):
+    set_limiter(RateLimiter(rpm=100, model_rpm=1, time_fn=clock))
+    body = client.post("/ai/rank/students", json={**RANK, "explain_top": 1}).json()
+    assert body["ranked"][0]["reason"]                      # the mock reason
+    # The explanation spent the only model token.
+    assert client.post("/ai/cv/skills", json=SKILLS).status_code == 429
+
+
+def _origin():
+    if not settings.CORS_ORIGINS:
+        pytest.skip("no CORS origins configured")
+    return settings.CORS_ORIGINS[0]
+
+
+# ---------------- CORS wraps the limiter ----------------
+#
+# The limiter used to run outside CORS. A 429 then had no
+# Access-Control-Allow-Origin, so a browser hid it behind a CORS error,
+# and every preflight OPTIONS spent a token from the model bucket.
+
+def _preflight(path):
+    return client.options(path, headers={
+        "Origin": _origin(),
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type"})
+
+
+def test_preflights_do_not_spend_the_model_budget(clock):
+    set_limiter(RateLimiter(rpm=100, model_rpm=1, time_fn=clock))
+    for _ in range(3):
+        assert _preflight("/ai/cv/skills").status_code == 200
+    # The single model token is still there for the real request.
+    r = client.post("/ai/cv/skills", json=SKILLS, headers={"Origin": _origin()})
+    assert r.status_code == 200
+
+
+def test_a_429_is_readable_by_the_browser(clock):
+    set_limiter(RateLimiter(rpm=1, model_rpm=1, time_fn=clock))
+    payload = {"student": {"skills": []}, "internships": []}
+    headers = {"Origin": _origin()}
+    client.post("/ai/recommend", json=payload, headers=headers)
+    r = client.post("/ai/recommend", json=payload, headers=headers)
+
+    assert r.status_code == 429
+    assert r.headers.get("access-control-allow-origin") in (_origin(), "*")
+    exposed = r.headers.get("access-control-expose-headers", "").lower()
+    assert "retry-after" in exposed
+    assert "x-request-id" in r.headers           # request id still outermost
+
+
+def test_successful_responses_expose_the_rate_limit_and_request_id_headers(clock):
+    set_limiter(RateLimiter(rpm=5, model_rpm=5, time_fn=clock))
+    r = client.post("/ai/recommend", json={"student": {"skills": []}, "internships": []},
+                    headers={"Origin": _origin()})
+    assert r.status_code == 200
+    exposed = r.headers.get("access-control-expose-headers", "").lower()
+    for name in ("x-request-id", "x-ratelimit-remaining", "x-ratelimit-bucket"):
+        assert name in exposed
+
+
+def test_an_origin_that_is_not_allowed_still_gets_no_cors_headers(clock):
+    if "*" in settings.CORS_ORIGINS:
+        pytest.skip("every origin is allowed in this environment")
+    set_limiter(RateLimiter(rpm=5, model_rpm=5, time_fn=clock))
+    r = client.post("/ai/recommend", json={"student": {"skills": []}, "internships": []},
+                    headers={"Origin": "http://not-allowed.example"})
+    assert r.status_code == 200
+    assert "access-control-allow-origin" not in r.headers
+
+
+def test_spent_model_budget_costs_the_explanations_not_the_ranking(clock):
+    """A 429 here would throw away a correct ranking to refuse an optional extra."""
+    set_limiter(RateLimiter(rpm=100, model_rpm=1, time_fn=clock))
+    client.post("/ai/cv/skills", json=SKILLS)                 # spends it
+    r = client.post("/ai/rank/students", json={**RANK, "explain_top": 1})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["returned"] == 1
+    assert body["explanations_unavailable"] is True
+    assert body["ranked"][0]["reason"] is None

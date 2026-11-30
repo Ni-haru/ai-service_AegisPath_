@@ -145,10 +145,16 @@ service echo that text back, so the failure is logged in full and returned as a
 fixed generic message. Otherwise a prompt injection becomes a reflected-output
 channel.
 
-**Middleware order.** Rate limiting is registered first in source order and the
-request-context middleware last, which means Starlette runs the context one
-*outside* the limiter — so a 429 still gets a request id and a completion line.
-One consequence worth knowing: both run before routing, so a request to a
+**Middleware order.** Outermost first: request id and timing → CORS → rate
+limit → Prometheus → routes. Starlette runs middleware in reverse registration
+order, so the request-context middleware is registered last. That keeps it
+outside the limiter, so a 429 still gets a request id and a completion line.
+CORS sits between the two, outside the limiter, for two reasons. A 429 passes
+back through CORS, so a browser can read it instead of seeing a CORS error.
+And preflight `OPTIONS` requests are answered there, never reaching the limiter
+or spending model budget. `expose_headers` lets browser code read
+`Retry-After`, the `X-RateLimit-*` headers and `X-Request-ID`.
+One consequence worth knowing: the limiter runs before routing, so a request to a
 non-existent `/ai/*` path is rate limited before FastAPI decides it does not
 exist. A typo can therefore report as "rate limited" rather than reaching the
 helpful 404.
@@ -491,6 +497,12 @@ service — it stops it. Meanwhile `/ai/recommend`, `/ai/jobs/search` and
 `/ai/rank/students` never touch the model at all, and throttling them at
 generation rates would punish the fast path for the slow one.
 
+`/ai/rag/ask` is a model path (an embedding call and a generation). Ranking
+explanations (`explain_top > 0`) are too, but the path cannot show that, so
+`rank_candidates` charges the model bucket itself through
+`RateLimiter.take_model()`. When that budget is spent the ranking is returned
+without reasons and with `explanations_unavailable: true`.
+
 Token bucket rather than a fixed window: a fixed window lets a caller send the
 whole minute's budget at second 59 and the next minute's at second 61, which is
 the burst it was supposed to prevent. Bucket refill is continuous.
@@ -573,7 +585,16 @@ so a mid-flight failure cannot become a 503. The only honest option is an in-ban
 `[error] ...` marker. Format is plain text, not SSE — worth knowing that a
 sentinel string is ambiguous if the model ever emits the literal text `[error]`.
 Fine while the frontend only displays the stream; switch to a JSON event format
-the day it parses it.
+the day it parses it. `stream_generate` raises the same typed `OllamaError`s as
+`generate_json`, which the in-band marker depends on: a raw `httpx` exception
+used to end the response as an empty 200.
+
+The stream also keeps §1's rule. It is plain-text sections, not JSON, and its
+first line is the Python score. `postcheck.StreamGuard` sits between the model
+and the client. It holds each line of "Weaknesses" and "Missing skills" until
+the line is complete and runs it through `sanitize_analysis`, and it drops any
+line that states a score. Everywhere else it holds only a line's first few
+words, so the typing effect survives.
 
 *Moderation.* Degrades to the rule layer rather than returning 503. See §6.
 
@@ -647,8 +668,11 @@ variables always win**. Without that ordering, the same `.env` that helps you
 locally silently overrides docker-compose's `environment:` block.
 
 `observability.audit_config()` enforces the rule that `config.py` is the only
-module reading the environment, and that every known variable appears in both
-`config.py` and `.env.example`. It runs as a test and as `make check-config`.
+module reading the environment (subpackages included), that it reads every known
+variable by name, that each `settings.X` is used somewhere, and that
+`.env.example` lists every variable exactly once and nothing else. The last
+rule matters because the loader keeps the first value, so a stale duplicate
+silently wins. It runs as a test and as `make check-config`.
 The rule decays silently otherwise — one `os.getenv` in a route handler and the
 value in `.env` stops being the value in effect. Exceptions live in
 `ALLOWED_DIRECT_ENV`, a dict rather than a list so each one carries the reason

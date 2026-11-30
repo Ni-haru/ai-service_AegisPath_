@@ -8,6 +8,7 @@ on. A generic "something broke" is useless to the frontend team.
 
 import json
 import logging
+import re
 from typing import AsyncIterator
 
 import httpx
@@ -78,6 +79,21 @@ MOCK_MODERATE = {"categories": [], "reasons": []}
 MOCK_RAG = {"answer": "Mock mode: retrieval ran, generation did not. "
                       "The retrieved documents are listed as sources."}
 
+# Same shape as a real stream (prompts.analyze_stream_prompt), split
+# into word-sized pieces so mock mode exercises the same line handling
+# as a real token stream.
+MOCK_STREAM_TEXT = (
+    "Strengths:\n"
+    "- The projects section names concrete work rather than coursework.\n"
+    "Weaknesses:\n"
+    "- No project states an outcome or a measurement.\n"
+    "Missing skills:\n"
+    "- CI/CD\n"
+    "Suggestions:\n"
+    "- Add one measured result to each project entry, such as users served or time saved.\n"
+)
+
+
 def mock_improve(section: str, content: str) -> dict:
     """Built per-request so 'original' echoes the caller's real input."""
     return {
@@ -139,6 +155,30 @@ async def list_models() -> list[str]:
         raise OllamaUnavailable(f"Cannot reach Ollama at {settings.OLLAMA_HOST}") from exc
 
     return [m.get("name", "") for m in resp.json().get("models", [])]
+
+
+def _timeout_error() -> OllamaTimeout:
+    return OllamaTimeout(
+        f"Model '{active_model()}' did not respond within "
+        f"{settings.OLLAMA_READ_TIMEOUT}s. A 7-8B model on a GPU answers in "
+        f"seconds, so this usually means Ollama is running on CPU — check "
+        f"'ollama ps' and look for 100% GPU in the PROCESSOR column. "
+        f"Otherwise use a smaller model or raise OLLAMA_READ_TIMEOUT."
+    )
+
+
+def _unreachable_error() -> OllamaUnavailable:
+    return OllamaUnavailable(
+        f"Cannot reach Ollama at {settings.OLLAMA_HOST}. In docker-compose "
+        f"the host must be the service name (http://ollama:11434), not localhost."
+    )
+
+
+def _not_pulled_error() -> OllamaModelNotFound:
+    return OllamaModelNotFound(
+        f"Ollama has no model named '{active_model()}'. "
+        f"Pull it first: ollama pull {active_model()}"
+    )
 
 
 def _model_is_present(wanted: str, available: list[str]) -> bool:
@@ -220,25 +260,13 @@ async def generate_json(prompt: str, mock_response: dict) -> dict:
         async with httpx.AsyncClient(timeout=_timeout()) as client:
             resp = await client.post(url, json=payload)
     except httpx.TimeoutException as exc:
-        raise OllamaTimeout(
-            f"Model '{active_model()}' did not respond within "
-            f"{settings.OLLAMA_READ_TIMEOUT}s. A 7-8B model on a GPU answers in "
-            f"seconds, so this usually means Ollama is running on CPU — check "
-            f"'ollama ps' and look for 100% GPU in the PROCESSOR column. "
-            f"Otherwise use a smaller model or raise OLLAMA_READ_TIMEOUT."
-        ) from exc
+        raise _timeout_error() from exc
     except httpx.HTTPError as exc:
-        raise OllamaUnavailable(
-            f"Cannot reach Ollama at {settings.OLLAMA_HOST}. In docker-compose "
-            f"the host must be the service name (http://ollama:11434), not localhost."
-        ) from exc
+        raise _unreachable_error() from exc
 
     # THE 404 CASE: Ollama is alive but the model was never pulled.
     if resp.status_code == 404:
-        raise OllamaModelNotFound(
-            f"Ollama has no model named '{active_model()}'. "
-            f"Pull it first: ollama pull {active_model()}"
-        )
+        raise _not_pulled_error()
 
     if resp.status_code >= 400:
         raise OllamaError(f"Ollama returned HTTP {resp.status_code}: {resp.text[:200]}")
@@ -254,25 +282,52 @@ async def generate_json(prompt: str, mock_response: dict) -> dict:
 
 
 async def stream_generate(prompt: str) -> AsyncIterator[str]:
-    """Token stream, for the 'typing' effect on the frontend later."""
+    """
+    Token stream, for the 'typing' effect on the frontend.
+
+    Every failure is raised as an OllamaError subclass, exactly as in
+    generate_json. That matters more here than anywhere: once the
+    response has started, the endpoint can only report a failure in band,
+    and it does that by catching OllamaError. A raw httpx exception
+    escaping from here used to end the response as an empty 200.
+    """
     if settings.MOCK_MODE:
-        for chunk in ("Analysing ", "your ", "CV..."):
-            yield chunk
+        for piece in re.findall(r"[^ \n]+ ?|\n", MOCK_STREAM_TEXT):
+            yield piece
         return
 
     url = f"{settings.OLLAMA_HOST}/api/generate"
     payload = {"model": active_model(), "prompt": prompt, "stream": True}
-    async with httpx.AsyncClient(timeout=_timeout()) as client:
-        async with client.stream("POST", url, json=payload) as resp:
-            if resp.status_code == 404:
-                raise OllamaModelNotFound(
-                    f"Ollama has no model named '{active_model()}'. "
-                    f"Pull it first: ollama pull {active_model()}"
-                )
-            async for line in resp.aiter_lines():
-                if not line:
-                    continue
-                try:
-                    yield json.loads(line).get("response", "")
-                except json.JSONDecodeError:
-                    continue
+    try:
+        async with httpx.AsyncClient(timeout=_timeout()) as client:
+            async with client.stream("POST", url, json=payload) as resp:
+                if resp.status_code == 404:
+                    raise _not_pulled_error()
+                if resp.status_code >= 400:
+                    # The body is logged, not raised: the message ends up
+                    # in the stream the student reads.
+                    body = (await resp.aread())[:200]
+                    logger.error("Ollama stream returned HTTP %d: %r",
+                                 resp.status_code, body)
+                    raise OllamaError(f"Ollama returned HTTP {resp.status_code}")
+
+                async for line in resp.aiter_lines():
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    # Ollama reports some failures (a model that fails to
+                    # load, running out of memory) as a line in a 200 stream.
+                    if data.get("error"):
+                        logger.error("Ollama reported an error mid-stream: %s",
+                                     str(data["error"])[:200])
+                        raise OllamaError("Ollama reported an error mid-stream")
+                    yield data.get("response", "")
+    except httpx.TimeoutException as exc:
+        raise _timeout_error() from exc
+    except httpx.HTTPError as exc:
+        raise _unreachable_error() from exc

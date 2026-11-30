@@ -22,9 +22,8 @@ explainable, and an LLM gives neither.
 import re
 from typing import Dict, List, Tuple
 
-from .config import settings
 from .scoring import score_cv
-from .models import CVData
+from .models import cv_within_limits
 
 
 def _norm(s: str) -> str:
@@ -98,23 +97,14 @@ def depth_score(education, skills, projects, experience) -> float:
     Reuses the same rubric as the generic CV score so a candidate cannot
     be strong here and weak there for no visible reason.
 
-    Inputs are truncated to CVData's limits first. StudentProfile has no
-    size cap but CVData does, so a candidate listing 99 skills would
-    otherwise raise a ValidationError inside scoring and turn a valid
-    request into a 500. Truncation is safe here because depth is a
-    coarse tiebreaker — the rubric saturates long before the cap, so
-    clipping cannot change the score of any realistic profile.
+    Inputs are fitted to CVData's limits first (`cv_within_limits`).
+    IdentifiedStudent has no size cap but CVData does, so an oversized
+    candidate would otherwise raise a ValidationError inside scoring and
+    turn the whole ranking request into a 500. Fitting is safe here because
+    depth is a coarse tiebreaker. The rubric saturates long before the
+    caps, so it cannot change the score of any realistic profile.
     """
-    n = settings.MAX_LIST_ITEMS
-    m = settings.MAX_ITEM_CHARS
-    clip = lambda xs: [str(x)[:m] for x in (xs or [])][:n]
-
-    cv = CVData(
-        education=clip(education),
-        skills=clip(skills),
-        projects=clip(projects),
-        experience=clip(experience),
-    )
+    cv = cv_within_limits(education, skills, projects, experience)
     score, _ = score_cv(cv)
     return round(score / 100, 3)
 

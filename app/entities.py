@@ -28,8 +28,9 @@ from typing import List, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
-from .config import settings
-from .models import CVData, Internship, StudentProfile
+from .models import (
+    CVData, Internship, RecommendRequest, StudentProfile, cv_within_limits,
+)
 
 SCHEMA_VERSION = "2.0"
 
@@ -183,24 +184,37 @@ class StudentDetail(StudentProfile):
         Collapse to the flat `CVData` every existing scorer expects.
 
         Structured entries win when present; the inherited string lists
-        are the fallback. Truncated to CVData's limits, because
-        StudentDetail has no size cap and CVData does — the same trap
-        evidence.py hit when a 99-skill profile raised a ValidationError
-        inside scoring and turned a valid request into a 500.
+        are the fallback. Fitted to CVData's limits (`cv_within_limits`),
+        including the total, because StudentDetail has no size cap and
+        CVData does. Clipping only each entry and each list still let a
+        large profile raise a ValidationError inside scoring.
         """
         education = [e.as_text() for e in self.education_detail] or list(self.education)
         projects = [p.as_text() for p in self.projects_detail] or list(self.projects)
         experience = [x.as_text() for x in self.experience_detail] or list(self.experience)
 
-        cap = settings.MAX_LIST_ITEMS
-        clip = lambda items: [i[: settings.MAX_ITEM_CHARS] for i in items[:cap] if i]
+        return cv_within_limits(education=education, skills=list(self.skills),
+                                projects=projects, experience=experience)
 
-        return CVData(
-            education=clip(education),
-            skills=clip(list(self.skills)),
-            projects=clip(projects),
-            experience=clip(experience),
-        )
+
+# --------------------------------------------------------- richer requests
+
+class DetailedRecommendRequest(RecommendRequest):
+    """
+    Request for /ai/recommend/detailed.
+
+    The same shape as `RecommendRequest`, with the enriched classes in
+    place of the plain ones. Both are subclasses of what they replace, so
+    a payload built for /ai/recommend still validates here, and the
+    internship-count limit is inherited.
+
+    Declaring the plain classes is what used to break this endpoint.
+    Pydantic drops unknown fields, so preferred_skills, education,
+    languages, location and level never reached fit.py, and every offer
+    was scored on required skills alone.
+    """
+    student: StudentDetail
+    internships: List[InternshipDetail] = Field(default_factory=list)
 
 
 # ------------------------------------------------------- richer responses
@@ -234,8 +248,9 @@ class RichRecommendResponse(BaseModel):
     schema_version: str = SCHEMA_VERSION
     total_offers: int
     returned: int
-    # Which signals actually decided the ranking, given the data
-    # supplied. Makes "why is this ranked here" answerable from the
-    # response alone.
+    # The signals and weights behind the TOP result. Offers that carry
+    # different fields are scored on different components, so each
+    # item's `components` holds its own weights; this summarises the
+    # one ranked first. Empty when there are no offers.
     weights_in_effect: dict = Field(default_factory=dict)
     recommendations: List[RichRecommendationItem] = Field(default_factory=list)

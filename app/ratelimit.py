@@ -15,7 +15,10 @@ Two buckets per client, because the two costs are unrelated:
 
 /ai/recommend, /ai/jobs/search and /ai/rank/students touch the general
 bucket only. They involve no model call, so throttling them at the same
-rate as generation would punish the fast paths for the slow ones.
+rate as generation would punish the fast paths for the slow ones. The
+one exception is /ai/rank/students with `explain_top > 0`, which does
+call the model. The path cannot show that, so the handler charges the
+model bucket itself through `take_model()`.
 
 Token bucket rather than a fixed window: a fixed window lets a caller
 send the whole minute's budget in the last second and the next minute's
@@ -45,6 +48,8 @@ MODEL_PATHS: Tuple[str, ...] = (
     "/ai/cv/improve",
     "/ai/cv/skills",
     "/ai/moderate",
+    # One embedding call and one generation per question.
+    "/ai/rag/ask",
 )
 
 
@@ -175,6 +180,21 @@ class RateLimiter:
             general = self._bucket(self._general, key, self.rpm, now)
             allowed, retry = general.take(now)
             return Decision(allowed, retry, "general", general.tokens, self.rpm)
+
+    def take_model(self, key: str) -> Decision:
+        """
+        Charge one token to the model bucket alone.
+
+        For a handler that only knows inside the request whether it will
+        call the model: /ai/rank/students does only when `explain_top` is
+        set. The middleware has already charged the general bucket, so
+        only the model bucket is touched here.
+        """
+        now = self._time()
+        with self._lock:
+            bucket = self._bucket(self._model, key, self.model_rpm, now)
+            allowed, retry = bucket.take(now)
+            return Decision(allowed, retry, "model", bucket.tokens, self.model_rpm)
 
     def reset(self) -> None:
         """Test helper. Never called by the app."""

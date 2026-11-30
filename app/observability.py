@@ -25,6 +25,8 @@ import uuid
 from contextvars import ContextVar
 from typing import Callable, List
 
+from .config import settings
+
 logger = logging.getLogger("ai-service.request")
 
 # ContextVar, not a global: concurrent requests in the same worker each
@@ -81,11 +83,6 @@ def configure_logging(level: str = "INFO") -> None:
 
 # ------------------------------------------------------------ middleware
 
-# Slow is not an error, but it is the thing you go looking for, so it
-# gets its own level rather than hiding among the INFO lines.
-SLOW_REQUEST_SEC = 10.0
-
-
 async def request_context_middleware(request, call_next):
     """
     Assign an id, time the request, log one completion line.
@@ -117,7 +114,11 @@ async def request_context_middleware(request, call_next):
     elapsed = time.perf_counter() - started
     response.headers["X-Request-ID"] = rid
 
-    log = logger.warning if elapsed >= SLOW_REQUEST_SEC else logger.info
+    # Slow is not an error, but it is the thing you go looking for, so it
+    # gets its own level rather than hiding among the INFO lines. Read per
+    # request from settings: a module-level copy is how this setting once
+    # ended up ignored.
+    log = logger.warning if elapsed >= settings.SLOW_REQUEST_SEC else logger.info
     log("%s %s -> %s in %.0f ms",
         request.method, request.url.path, status, elapsed * 1000)
 
@@ -154,7 +155,6 @@ ALLOWED_DIRECT_ENV: dict = {
     # KNOWN_ENV_VARS list match the check, which is noise rather than a
     # finding.
     "observability.py": "the auditor cannot audit itself",
-    "fixtures.py": "MOCK_DATA_DIR — move into config.py",
 }
 
 
@@ -166,28 +166,51 @@ def audit_config(app_dir) -> List[str]:
     reading lives in config.py" is a rule that decays silently — one
     `os.getenv` in a route handler, and the value in .env stops being
     the value in effect.
+
+    Every check here is one a real bug slipped past:
+
+      * env reads outside config.py, in any module including app/rag/
+      * config.py must read each variable BY NAME. A settings attribute
+        that happens to share the name is not a read; RAG_CACHE_PATH
+        was hard-coded that way and passed a plain substring check.
+      * each setting must be used outside config.py. SLOW_REQUEST_SEC
+        was read into settings while the middleware used its own copy.
+      * .env.example must list each variable once, and nothing else. The
+        loader keeps the FIRST value, so a stale duplicate block
+        silently overrode the current one.
     """
     import pathlib
     import re
 
     problems: List[str] = []
     app_dir = pathlib.Path(app_dir)
+    sources = {
+        path.relative_to(app_dir).as_posix(): path.read_text()
+        for path in sorted(app_dir.rglob("*.py"))
+    }
 
     getenv = re.compile(r"os\.(getenv|environ)")
-    for path in sorted(app_dir.glob("*.py")):
-        if path.name == "config.py" or path.name in ALLOWED_DIRECT_ENV:
+    for name, text in sources.items():
+        if name == "config.py" or name in ALLOWED_DIRECT_ENV:
             continue
-        for number, line in enumerate(path.read_text().splitlines(), 1):
+        for number, line in enumerate(text.splitlines(), 1):
             if getenv.search(line) and not line.strip().startswith("#"):
                 problems.append(
-                    f"{path.name}:{number} reads the environment directly — "
+                    f"{name}:{number} reads the environment directly — "
                     f"move it into config.py"
                 )
 
-    text = (app_dir / "config.py").read_text()
+    config_text = sources.get("config.py", "")
+    users = "\n".join(text for name, text in sources.items() if name != "config.py")
     for name in KNOWN_ENV_VARS:
-        if name not in text:
-            problems.append(f"{name} is documented but config.py never reads it")
+        if not re.search(rf"[\"']{name}[\"']", config_text):
+            problems.append(
+                f"{name} is documented but config.py never reads it from the environment")
+        elif not re.search(
+                rf"settings\.{name}\b|getattr\(\s*settings\s*,\s*[\"']{name}[\"']", users):
+            problems.append(
+                f"{name} is read into settings but nothing uses settings.{name}, "
+                f"so setting it has no effect")
 
     example = app_dir.parent / ".env.example"
     if example.exists():
@@ -195,6 +218,15 @@ def audit_config(app_dir) -> List[str]:
         for name in KNOWN_ENV_VARS:
             if name not in listed:
                 problems.append(f"{name} is missing from .env.example")
+
+        keys = [line.split("=", 1)[0].strip() for line in listed.splitlines()
+                if "=" in line and not line.lstrip().startswith("#")]
+        for name in sorted({k for k in keys if keys.count(k) > 1}):
+            problems.append(
+                f"{name} appears more than once in .env.example — the loader "
+                f"keeps the first value, so the later line is ignored")
+        for name in sorted(set(keys) - set(KNOWN_ENV_VARS)):
+            problems.append(f"{name} is in .env.example but the service never reads it")
     else:
         problems.append(".env.example does not exist")
 

@@ -20,7 +20,7 @@ make test-fast                 # same tests, one line per file
 or directly:
 
 ```bash
-pytest                            # all 246
+pytest                            # all 378
 pytest -q                         # one line per file
 pytest tests/test_security_cases.py
 pytest -k injection               # match by name
@@ -285,7 +285,7 @@ What the loader tests pin down:
 
 ## Faking the model
 
-Three techniques, in order of preference.
+Four techniques, in order of preference.
 
 **1. Let mock mode handle it.** For happy paths, do nothing — `conftest.py`
 already forces `MOCK_MODE=true`.
@@ -347,6 +347,13 @@ async def failing_stream(prompt):
     raise OllamaUnavailable("gone")
     yield  # pragma: no cover
 ```
+
+**4. Fake Ollama's HTTP for bugs inside the client itself.** Patching
+`stream_generate` cannot catch a bug in `stream_generate`'s own error handling.
+That is how an unreachable Ollama ending the stream as an empty 200 went
+unnoticed. `tests/test_stream.py` therefore runs the real function against
+`httpx.MockTransport` through its `fake_ollama` fixture, raising `ConnectError`
+or `ReadTimeout`, or returning a 500 or an `{"error": …}` line mid-stream.
 
 ---
 
@@ -495,7 +502,7 @@ cannot answer, all runnable by hand before a demo or a review:
 
 ```bash
 make layout        # files in the right place (also runs before make test)
-make check-config  # config.py owns all environment reading
+make check-config  # config.py owns env reading; every setting used; .env.example exact
 make lint          # py_compile — syntax/import errors only
 make eval          # do the AI features still behave? 36 named cases
 make verify        # all the offline checks, in fail-fast order

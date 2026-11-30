@@ -48,11 +48,27 @@ def _int(name: str, default: int) -> int:
         return default
 
 
+_ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def _path(name: str, default: pathlib.Path) -> str:
+    """
+    A filesystem path. Relative values resolve from the project root, the
+    folder holding .env, so the same value works from any working
+    directory and in Docker, where the root is WORKDIR /app.
+    """
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return str(default)
+    path = pathlib.Path(raw).expanduser()
+    return str(path if path.is_absolute() else _ROOT / path)
+
+
 class Settings:
     SERVICE_NAME: str = "ai-service"
     VERSION: str = "0.3.1"
 
-        # ---------- rag ----------
+    # ---------- rag ----------
     #
     # Documents arrive per request, so this cap is what stands between a
     # caller and an unbounded embedding job.
@@ -62,17 +78,20 @@ class Settings:
 
     RAG_EMBED_MODEL: str = os.getenv("RAG_EMBED_MODEL", "nomic-embed-text")
     RAG_EMBED_TIMEOUT: int = _int("RAG_EMBED_TIMEOUT", 60)
-    # Anchored to this file, like the fixture directory, so Docker's
-    # COPY puts it where the code looks for it.
-    RAG_CACHE_PATH: str = os.path.join(
-        os.path.dirname(__file__), "mock_data", ".rag_cache.json")
+    # Default anchored to this file, like the fixture directory, so
+    # Docker's COPY puts it where the code looks for it. In a container
+    # that path is the image layer and is lost on restart: point this at
+    # a mounted volume to keep the vectors.
+    RAG_CACHE_PATH: str = _path(
+        "RAG_CACHE_PATH", _ROOT / "app" / "mock_data" / ".rag_cache.json")
 
     # ---------- mode ----------
 
     # Mock mode returns canned JSON instead of calling Ollama, so a
     # fresh clone runs with zero setup.
     MOCK_MODE: bool = _bool("MOCK_MODE", True)
-    MOCK_DATA_DIR: str = os.getenv("MOCK_DATA_DIR", "")
+    # Sample CVs and internships for the dev benches (fixtures.py).
+    MOCK_DATA_DIR: str = _path("MOCK_DATA_DIR", _ROOT / "app" / "mock_data")
 
     # ---------- ollama ----------
 

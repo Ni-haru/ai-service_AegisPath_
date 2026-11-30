@@ -29,7 +29,7 @@ from .models import (
 )
 from . import prompts
 from .matching import rank_internships
-from .postcheck import sanitize_analysis
+from .postcheck import StreamGuard, sanitize_analysis
 from .scoring import score_cv, explain as explain_score
 from .fixtures import load_candidates, load_internships
 from .jobsearch import JobSearchRequest, JobSearchResponse, search_jobs
@@ -81,10 +81,12 @@ async def lifespan(_: FastAPI):
         "mock" if settings.MOCK_MODE else "ollama",
         settings.OLLAMA_HOST, settings.OLLAMA_MODEL,
     )
+    # Before `yield`, i.e. at boot. After it, this ran at shutdown, which
+    # is too late to tell anyone what the running service was using.
+    log_effective_config(settings, logger.info)
     ready, reason = await check_model()
     (logger.info if ready else logger.warning)("Readiness: %s", reason)
     yield
-    log_effective_config(settings, logger.info)
 
 
 app = FastAPI(
@@ -97,13 +99,8 @@ app = FastAPI(
     openapi_url="/openapi.json",
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.CORS_ORIGINS,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# CORS is registered further down, between the rate limiter and the
+# request-context middleware. See the note there.
 
 # Prometheus /metrics for the DevOps module. Optional import so the
 # service still boots if the package isn't installed yet.
@@ -393,30 +390,56 @@ async def analyze_cv_stream(req: AnalyzeRequest):
     """
     Token-by-token analysis, for the 'typing' effect on the frontend.
 
-    Errors are surfaced IN BAND as an `[error] ...` marker, not as a
+    The same guarantees as /ai/cv/analyze, held while streaming:
+
+      * The first line is the Python score with its breakdown, written
+        before the model starts. The model is not asked for a score, and
+        StreamGuard drops any score line it writes anyway, so injected
+        text cannot put a number in front of the student.
+      * StreamGuard applies sanitize_analysis line by line: a "missing"
+        skill the CV already lists, or a bare skill named as a weakness,
+        is dropped before it is sent.
+
+    The body is plain text in four sections (Strengths, Weaknesses,
+    Missing skills, Suggestions), one point per line, meant to be shown
+    as it arrives.
+
+    Errors are surfaced IN BAND as an `[error] ...` line, not as a
     status code. Once the first chunk is written the status line and
     headers are already on the wire, so a mid-flight failure physically
     cannot become a 503 — the only honest option is to emit it in the
     stream and let the client react.
 
-    Format is plain text rather than SSE: the client reads the body as
-    a stream and appends chunks directly. Trade-off worth knowing — a
-    sentinel string is ambiguous if the model ever emits the literal
-    text `[error]`, which a JSON event format would avoid. Fine at this
-    scale, but that's the reason to switch if the frontend ever parses
-    the stream rather than just displaying it.
+    Plain text rather than SSE: the client reads the body as a stream
+    and appends chunks directly. Trade-off worth knowing — a sentinel
+    string is ambiguous if the model ever emits the literal text
+    `[error]`, which a JSON event format would avoid. Fine while the
+    frontend only displays the stream; switch if it ever parses it.
     """
-    prompt = prompts.analyze_prompt(req.cv.model_dump_json(),
-                                    compact=settings.COMPACT_PROMPTS)
+    score, breakdown = score_cv(req.cv)
+    logger.info("CV scored %d — %s", score, explain_score(breakdown))
+    prompt = prompts.analyze_stream_prompt(req.cv.model_dump_json())
+    guard = StreamGuard(req.cv)
 
     async def token_stream():
+        yield f"Score: {score}/100 ({explain_score(breakdown)})\n\n"
         try:
             async for chunk in stream_generate(prompt):
-                if chunk:
-                    yield chunk
+                text = guard.feed(chunk)
+                if text:
+                    yield text
+            tail = guard.flush()
+            if tail:
+                yield tail
         except OllamaError as exc:
             logger.warning("Stream failed mid-flight: %s", exc)
-            yield f"[error] {exc}"
+            yield f"\n[error] {exc}"
+        except Exception:
+            # Broad on purpose, for the reason above: after the first
+            # chunk this line is the only way left to report a failure.
+            # Anything uncaught ends the response as a truncated 200.
+            logger.exception("Stream failed with an unexpected error")
+            yield "\n[error] The analysis stopped because of an unexpected error."
 
     return StreamingResponse(token_stream(), media_type="text/plain")
 
@@ -492,7 +515,7 @@ async def search_internships(req: JobSearchRequest):
 
 
 @app.post("/ai/rank/students", response_model=RankStudentsResponse, tags=["recommend"])
-async def rank_candidates(req: RankStudentsRequest):
+async def rank_candidates(req: RankStudentsRequest, request: Request):
     """
     Company side: rank candidates for one internship.
 
@@ -500,6 +523,11 @@ async def rank_candidates(req: RankStudentsRequest):
     result list has to be reproducible and fast enough for a search box.
     The response carries schema_version and generated_at so whoever
     stores it can tell what produced it.
+
+    `explain_top > 0` is the one model call here, so it is charged to the
+    caller's model budget. When that budget is spent the ranking is still
+    returned, without reasons and with `explanations_unavailable: true`:
+    a 429 would throw away a correct result to refuse an optional extra.
     """
     ranked = rank_students(req.internship, req.students, req.min_score,
                            req.limit, req.rank_by)
@@ -509,11 +537,22 @@ async def rank_candidates(req: RankStudentsRequest):
     # this is the one place a broad except is the right call.
     unavailable = False
     if req.explain_top and ranked:
-        try:
-            await _attach_reasons(req, ranked[: req.explain_top])
-        except Exception as exc:
-            logger.warning("Could not generate ranking explanations: %s", exc)
+        if not _take_model_budget(request):
+            logger.warning("Ranking explanations skipped: model rate limit reached")
             unavailable = True
+        else:
+            try:
+                attached = await _attach_reasons(req, ranked[: req.explain_top])
+            except Exception as exc:
+                logger.warning("Could not generate ranking explanations: %s", exc)
+                unavailable = True
+            else:
+                # A reply in the wrong shape raises nothing but explains
+                # nobody. The caller must not read that as success.
+                if attached == 0:
+                    logger.warning("Ranking explanations unusable: no reason "
+                                   "matched a shortlisted candidate")
+                    unavailable = True
 
     return RankStudentsResponse(
         explanations_unavailable=unavailable,
@@ -524,12 +563,17 @@ async def rank_candidates(req: RankStudentsRequest):
     )
 
 
-async def _attach_reasons(req, top) -> None:
+async def _attach_reasons(req, top) -> int:
     """
     One model call for the whole shortlist, not one per candidate.
 
     A per-candidate loop would make a recruiter's search box cost N model
     calls; batching keeps it at exactly one regardless of shortlist size.
+
+    Returns how many candidates got a reason. Entries in the wrong shape
+    are skipped one by one rather than failing the rest. A student_id
+    sent back as a numeric string ("101") still matches, because small
+    models often quote numbers.
     """
     candidates = json.dumps([
         {"student_id": r.student_id, "score": r.score,
@@ -546,14 +590,40 @@ async def _attach_reasons(req, top) -> None:
     prompt = prompts.rank_reason_prompt(req.internship.model_dump_json(), candidates)
     data = await generate_json(prompt, mock)
 
+    reasons = data.get("reasons") if isinstance(data, dict) else None
+    if not isinstance(reasons, list):
+        return 0
+
     by_id = {r.student_id: r for r in top}
-    for entry in (data or {}).get("reasons", []):
-        item = by_id.get(entry.get("student_id"))
-        if item and isinstance(entry.get("reason"), str):
-            item.reason = entry["reason"].strip()
+    attached = 0
+    for entry in reasons:
+        if not isinstance(entry, dict):
+            continue
+        sid = entry.get("student_id")
+        if isinstance(sid, str) and sid.strip().isdigit():
+            sid = int(sid)
+        # bool is an int in Python, and True == 1 would match student 1.
+        valid_id = isinstance(sid, int) and not isinstance(sid, bool)
+        item = by_id.get(sid) if valid_id else None
+        text = entry.get("reason")
+        if item and isinstance(text, str) and text.strip() and item.reason is None:
+            item.reason = text.strip()
+            attached += 1
+    return attached
 
 
 # ------------------------------------------------------------- internals
+
+def _take_model_budget(request: Request) -> bool:
+    """
+    Charge one model-bucket token for a model call the rate-limit
+    middleware could not see coming from the path alone. Always True
+    when rate limiting is off.
+    """
+    if not settings.RATE_LIMIT_ENABLED:
+        return True
+    return get_limiter().take_model(client_key(request)).allowed
+
 
 def _ui_file(name: str, media_type: str | None = None):
     if not settings.ENABLE_UI:
@@ -679,19 +749,40 @@ async def rate_limit(request, call_next):
     return response
 
 
+# CORS runs OUTSIDE the rate limiter (registered after it, so it wraps it).
+# Two things depend on that:
+#   * a 429 passes back through CORS and gets Access-Control-Allow-Origin.
+#     Without it a browser hides the 429 behind a generic CORS error, and
+#     the frontend cannot tell "slow down" from "network down".
+#   * preflight OPTIONS requests are answered here and never reach the
+#     limiter, so they no longer spend the caller's model budget.
+# expose_headers lets browser code read Retry-After, the rate-limit
+# headers and the request id. None of them is CORS-safelisted.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.CORS_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["Retry-After", "X-Request-ID", "X-RateLimit-Limit",
+                    "X-RateLimit-Remaining", "X-RateLimit-Bucket"],
+)
+
 # Registered LAST so it runs FIRST — Starlette applies middleware in
-# reverse registration order.
+# reverse registration order. Order, outermost first:
+#   request id + timing → CORS → rate limit → Prometheus → routes
 app.middleware("http")(request_context_middleware)
 
 from .entities import (
-    ComponentScore, RichRecommendationItem, RichRecommendResponse, StudentDetail,
+    ComponentScore, DetailedRecommendRequest, RichRecommendationItem,
+    RichRecommendResponse,
 )
 from .fit import fit_breakdown, explain as explain_fit, weights_in_effect
 
 
 @app.post("/ai/recommend/detailed", response_model=RichRecommendResponse,
           tags=["recommend"])
-async def recommend_detailed(req: RecommendRequest):
+async def recommend_detailed(req: DetailedRecommendRequest):
     """
     Same question as /ai/recommend, six signals instead of one.
 
@@ -699,13 +790,27 @@ async def recommend_detailed(req: RecommendRequest):
     model declared as the parent class silently drops a subclass's
     fields on serialisation, which looks like the scorer failing.
 
+    The request takes InternshipDetail and StudentDetail, so the enriched
+    fields reach fit.py. A plain /ai/recommend payload still validates and
+    scores exactly as it does there.
+
     Still no model call. The `reason` is written by fit.explain().
     """
-    student = StudentDetail(**req.student.model_dump())
-    items = []
-    for job in req.internships:
-        b = fit_breakdown(student, job)
-        items.append(RichRecommendationItem(
+    # fit.py reads education as strings. Structured entries win when the
+    # caller sent them, the same rule as StudentDetail.flatten(). Not
+    # flatten() itself: it also shortens text to fit CVData's limits, and
+    # substring matching on education should see the full text.
+    education = ([e.as_text() for e in req.student.education_detail]
+                 or list(req.student.education))
+    student = req.student.model_copy(update={"education": education})
+
+    scored = [(job, fit_breakdown(student, job)) for job in req.internships]
+    # Same tie-break as everywhere else: id ascending, so identical
+    # requests return identical ordering and paging never drops a row.
+    scored.sort(key=lambda pair: (-pair[1].score, pair[0].id))
+
+    items = [
+        RichRecommendationItem(
             internship_id=job.id,
             score=b.score,
             matched_skills=b.matched_skills,
@@ -713,20 +818,14 @@ async def recommend_detailed(req: RecommendRequest):
             matched_preferred=b.matched_preferred,
             components=[ComponentScore(**c._asdict()) for c in b.components],
             reason=explain_fit(b),
-        ))
-
-    # Same tie-break as everywhere else: id ascending, so identical
-    # requests return identical ordering and paging never drops a row.
-    items.sort(key=lambda i: (-i.score, i.internship_id))
-
-    effective = {}
-    for job in req.internships[:1]:
-        effective = weights_in_effect(fit_breakdown(student, job))
+        )
+        for job, b in scored
+    ]
 
     return RichRecommendResponse(
         total_offers=len(req.internships),
         returned=len(items),
-        weights_in_effect=effective,
+        weights_in_effect=weights_in_effect(scored[0][1]) if scored else {},
         recommendations=items,
     )
 

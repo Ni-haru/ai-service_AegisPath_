@@ -95,6 +95,9 @@ def test_every_cv_prompt_carries_the_injection_defence():
     ]
     for p in paths:
         assert prompts.SAFETY_PREFIX in p
+    # The stream asks for plain text instead of JSON, so it carries the
+    # same defence with a different output-format sentence.
+    assert prompts.CV_DATA_NOT_INSTRUCTIONS in prompts.analyze_stream_prompt(cv)
 
 
 def test_injection_cannot_force_a_perfect_score_through_the_deterministic_path():
@@ -217,6 +220,57 @@ def test_ranking_survives_a_timeout_in_the_explanation_call(monkeypatch):
         "explain_top": 1}).json()
     assert body["returned"] == 1
     assert body["explanations_unavailable"] is True
+
+
+# A model that answers without raising, but not with usable reasons, used
+# to leave explanations_unavailable false: no reasons, reported as success.
+SHORTLIST = {
+    "internship": {"id": 1, "title": "t", "required_skills": ["python", "docker"]},
+    "students": [{"id": 1, "skills": ["python"]},
+                 {"id": 2, "skills": ["python", "docker"]}],
+    "explain_top": 2,
+}
+
+
+def _rank_with_reply(monkeypatch, reply):
+    async def fake(prompt, mock_response):
+        return reply
+    monkeypatch.setattr("app.main.generate_json", fake)
+    r = client.post("/ai/rank/students", json=SHORTLIST)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["returned"] == 2                    # the ranking itself is never lost
+    return body, {c["student_id"]: c["reason"] for c in body["ranked"]}
+
+
+@pytest.mark.parametrize("reply", [
+    {"score": 90},                                   # wrong shape entirely
+    {"reasons": "both are fine"},                    # reasons is not a list
+    {"reasons": [{"id": 1, "text": "x"}]},           # wrong keys
+    {"reasons": [{"student_id": 99, "reason": "x"}]},  # nobody on the shortlist
+    {"reasons": [{"student_id": True, "reason": "x"}]},  # True == 1 must not match
+    [],                                              # not an object
+])
+def test_unusable_explanations_are_reported_unavailable(monkeypatch, reply):
+    body, reasons = _rank_with_reply(monkeypatch, reply)
+    assert body["explanations_unavailable"] is True
+    assert reasons == {1: None, 2: None}
+
+
+def test_partial_explanations_are_kept_and_not_flagged(monkeypatch):
+    body, reasons = _rank_with_reply(monkeypatch, {"reasons": [
+        {"student_id": 2, "reason": "Covers both required skills."}, "junk"]})
+    assert body["explanations_unavailable"] is False
+    assert reasons == {1: None, 2: "Covers both required skills."}
+
+
+def test_quoted_student_ids_still_match(monkeypatch):
+    """Small models often send numbers as strings."""
+    body, reasons = _rank_with_reply(monkeypatch, {"reasons": [
+        {"student_id": "1", "reason": "Missing docker."},
+        {"student_id": "2", "reason": "Covers both."}]})
+    assert body["explanations_unavailable"] is False
+    assert reasons == {1: "Missing docker.", 2: "Covers both."}
 
 
 # -------------------------------------------- the mapping itself, as a table

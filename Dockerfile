@@ -37,7 +37,15 @@ COPY app/ ./app/
 # Run as an unprivileged user. A container process running as root
 # that escapes the container is root on the host — this is the single
 # cheapest hardening step and it costs nothing.
+#
+# /app/cache is the mount point for the RAG embedding cache, so vectors
+# survive a restart:  -v ai-cache:/app/cache
+#                     -e RAG_CACHE_PATH=/app/cache/rag_cache.json
+# It must exist in the image, owned by appuser: Docker gives a new named
+# volume the ownership of the directory it is mounted over, and a volume
+# mounted on a missing path is root-owned and unwritable for appuser.
 RUN useradd --system --uid 10001 --no-create-home appuser \
+    && mkdir -p /app/cache \
     && chown -R appuser:appuser /app
 USER appuser
 

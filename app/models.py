@@ -48,6 +48,56 @@ class CVData(BaseModel):
         return self
 
 
+def cv_within_limits(education=(), skills=(), projects=(), experience=()) -> CVData:
+    """
+    Build a CVData for internal scoring from lists that have no size
+    limits of their own (IdentifiedStudent, StudentDetail).
+
+    Clipping each entry and each list is not enough. Four lists of
+    MAX_LIST_ITEMS entries of MAX_ITEM_CHARS characters is ten times
+    MAX_CV_CHARS, and CVData rejects the total, which turned a single large
+    candidate into a 500 for a whole ranking request.
+
+    When the total is over budget, the longest entries are shortened to one
+    common length and nothing is dropped. Entry counts survive, and the
+    rubric weighs them most. With the default limits the common length
+    cannot fall below 100 characters (200 entries × 100 = 20 000), well past
+    the 40 at which score_cv counts an entry as detailed. A profile that
+    already fits comes back unchanged, apart from blank entries, which
+    score_cv ignores anyway.
+    """
+    n, m = settings.MAX_LIST_ITEMS, settings.MAX_ITEM_CHARS
+    fields = [
+        [str(x)[:m] for x in (values or []) if str(x).strip()][:n]
+        for values in (education, skills, projects, experience)
+    ]
+
+    lengths = sorted(len(s) for field in fields for s in field)
+    if sum(lengths) > settings.MAX_CV_CHARS:
+        cap = _common_cap(lengths, settings.MAX_CV_CHARS)
+        fields = [[s[:cap] for s in field] for field in fields]
+
+    education, skills, projects, experience = fields
+    return CVData(education=education, skills=skills,
+                  projects=projects, experience=experience)
+
+
+def _common_cap(sorted_lengths, budget: int) -> int:
+    """
+    The largest length L such that every entry cut to at most L fits the
+    budget. Short entries keep their full length, and only entries longer
+    than L are cut.
+    """
+    remaining, left = budget, len(sorted_lengths)
+    for length in sorted_lengths:
+        share = remaining // left
+        if length > share:
+            return share
+        remaining -= length
+        left -= 1
+    return sorted_lengths[-1] if sorted_lengths else 0
+
+
 class SkillItem(BaseModel):
     name: str
     category: str  # programming | infrastructure | security | data | soft-skill | other

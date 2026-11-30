@@ -46,20 +46,18 @@ rare case a real deployment wants CVs to come from somewhere else.
 
 import json
 import logging
-import os
 import pathlib
 
 from pydantic import ValidationError
 
+from .config import settings
 from .models import CVData, Internship
 
 logger = logging.getLogger("ai-service.fixtures")
 
-MOCK_DATA_DIR = (
-    pathlib.Path(os.environ["MOCK_DATA_DIR"]).expanduser().resolve()
-    if os.getenv("MOCK_DATA_DIR")
-    else pathlib.Path(__file__).resolve().parent / "mock_data"
-)
+# Read through config.py like every other setting. Its default is this
+# module's own mock_data/ folder.
+MOCK_DATA_DIR = pathlib.Path(settings.MOCK_DATA_DIR).resolve()
 CV_DIR = MOCK_DATA_DIR / "cvs"
 INTERNSHIP_DIR = MOCK_DATA_DIR / "internships"
 
@@ -145,8 +143,3 @@ def load_internships() -> list[dict]:
             continue
         offers.append({"file": path.name, "offer": valid.model_dump()})
     return offers
-
-from .config import settings
-
-_DIR = pathlib.Path(settings.MOCK_DATA_DIR) if settings.MOCK_DATA_DIR \
-    else pathlib.Path(__file__).parent / "mock_data"
